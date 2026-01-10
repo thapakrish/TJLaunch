@@ -179,30 +179,17 @@ We use a **Hybrid Deliberation** approach: independent voting followed by confli
 
 ## Implementation Phases
 
-### Phase 1: Foundation (Morning)
-- FastAPI + MongoDB setup
-- Session CRUD endpoints
-- Basic agent structure
+See **[PHASES.md](./PHASES.md)** for the complete development plan using vertical slices.
 
-### Phase 2: Real Agents (Afternoon)
-- 4 stakeholder agents with Gemini
-- Parallel execution
-- State sharing
+Each phase delivers testable end-to-end functionality with both backend and frontend:
 
-### Phase 3: Research & Synthesis (Evening)
-- Google Search integration
-- Conflict detection
-- Final decision generation
-
-### Phase 4: Real-Time UI (Night)
-- WebSocket streaming
-- Agent thinking display
-- Decision visualization
-
-### Phase 5: Human-in-the-Loop (Polish)
-- Context injection UI
-- Vote override modal
-- Override audit trail
+1. **Session Management** - Create/list sessions with UI
+2. **Research Phase** - Research agent + display results
+3. **Stakeholder Voting** - 4 agents + real-time agent cards
+4. **Conflict Resolution** - Detection + deliberation UI
+5. **Final Decision** - Synthesis + decision display
+6. **Human-in-the-Loop** - Context injection + vote override
+7. **Polish & Demo Mode** - Pre-loaded scenarios, animations
 
 ---
 

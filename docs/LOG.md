@@ -71,7 +71,23 @@ This document tracks key decisions, progress, and learnings throughout the hacka
 - Creates engaging demo interactions
 - Maintains audit trail for transparency
 
-### Decision 4: MongoDB Schema Design
+### Decision 4: Custom FastAPI + ADK Agents (Option C)
+
+**Date**: Session 2
+**Decision**: Build custom FastAPI backend that uses ADK agents internally
+**Alternatives Considered**:
+1. `adk web` - Built-in chat UI (too generic for our "war room" experience)
+2. `adk api_server` + Custom React (limited WebSocket streaming control)
+3. Custom FastAPI wrapping ADK agents (full control) ✓
+
+**Rationale**:
+- Need custom UI with 4 parallel agent cards, not a chat interface
+- Need fine-grained WebSocket control for real-time "thinking" streams
+- Need direct MongoDB integration for session persistence
+- Still use ADK patterns internally (LlmAgent, ParallelAgent, SequentialAgent)
+- Pattern follows deep-search and realtime-conversational-agent examples
+
+### Decision 5: MongoDB Schema Design
 
 **Date**: Session 1
 **Decision**: Five collections with event sourcing pattern
@@ -155,33 +171,26 @@ class StakeholderVote(BaseModel):
 - [x] Designed system architecture
 - [x] Created documentation structure
 
-### Session 2 - Documentation (Planned)
+### Session 2 - Phase 1 Implementation (In Progress)
 
-- [ ] Review and refine documentation
-- [ ] Set up project structure (backend/, frontend/)
+- [x] Decided on Option C: Custom FastAPI + ADK agents
+- [x] Created PHASES.md with vertical slice development plan
+- [ ] Set up backend/ directory with FastAPI skeleton
 - [ ] Implement MongoDB connection module
-- [ ] Create initial FastAPI skeleton
+- [ ] Create session CRUD endpoints
+- [ ] Set up frontend/ with React + Vite + Tailwind + shadcn
+- [ ] Build landing page and session creation form
+- [ ] Build sessions list and detail pages
 
-### Session 3 - Agent Implementation (Planned)
+### Future Sessions (Following PHASES.md)
 
-- [ ] Implement stakeholder agent prompts
-- [ ] Create research agent with Google Search
-- [ ] Build conflict detection logic
-- [ ] Test agent interactions
-
-### Session 4 - Frontend & Integration (Planned)
-
-- [ ] Create React app skeleton
-- [ ] Implement WebSocket connection
-- [ ] Build agent visualization components
-- [ ] End-to-end testing
-
-### Session 5 - Demo Prep (Planned)
-
-- [ ] Load demo scenarios
-- [ ] Test demo flow
-- [ ] Prepare presentation
-- [ ] Record backup demo video
+See [PHASES.md](./PHASES.md) for the complete vertical slice plan:
+- Phase 2: Research Phase (agent + UI display)
+- Phase 3: Stakeholder Voting (4 agents + real-time cards)
+- Phase 4: Conflict Resolution (detection + deliberation UI)
+- Phase 5: Final Decision (synthesis + decision display)
+- Phase 6: Human-in-the-Loop (context injection + vote override)
+- Phase 7: Polish & Demo Mode
 
 ---
 
