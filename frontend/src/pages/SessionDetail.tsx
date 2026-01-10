@@ -3,18 +3,22 @@ import { useParams, Link } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { AgentCard } from '@/components/AgentCard';
+import { DecisionCard } from '@/components/DecisionCard';
 import {
   getSession,
   startResearch,
   getResearch,
   startReview,
   getVotes,
+  getDecision,
+  generateDecision,
   createVotingWebSocket,
   type Session,
   type ResearchData,
   type StakeholderVote,
   type AgentEvent,
   type VotingStatus,
+  type FinalDecision,
 } from '@/lib/api';
 import {
   ArrowLeft,
@@ -68,6 +72,12 @@ export function SessionDetail() {
   const [agentEvents, setAgentEvents] = useState<Record<string, AgentEvent>>({});
   const [conflictsDetected, setConflictsDetected] = useState(false);
   const [votingLoading, setVotingLoading] = useState(false);
+
+  // Decision state
+  const [decision, setDecision] = useState<FinalDecision | null>(null);
+  const [decisionStatus, setDecisionStatus] = useState<string>('pending');
+  const [decisionLoading, setDecisionLoading] = useState(false);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -126,11 +136,29 @@ export function SessionDetail() {
     }
   }, [sessionId, agentStatuses]);
 
+  const fetchDecision = useCallback(async () => {
+    if (!sessionId) return;
+
+    try {
+      const data = await getDecision(sessionId);
+      setDecisionStatus(data.status);
+      if (data.decision) {
+        setDecision(data.decision);
+      }
+      if (data.error) {
+        setDecisionError(data.error);
+      }
+    } catch (err) {
+      console.error('Failed to fetch decision:', err);
+    }
+  }, [sessionId]);
+
   useEffect(() => {
     fetchSession();
     fetchResearch();
     fetchVotes();
-  }, [fetchSession, fetchResearch, fetchVotes]);
+    fetchDecision();
+  }, [fetchSession, fetchResearch, fetchVotes, fetchDecision]);
 
   // Poll for research completion
   useEffect(() => {
@@ -143,9 +171,11 @@ export function SessionDetail() {
     }
   }, [researchStatus, fetchResearch, fetchSession]);
 
-  // WebSocket connection for voting
+  // WebSocket connection for voting and decision
   useEffect(() => {
-    if (!sessionId || votingStatus !== 'in_progress') return;
+    if (!sessionId) return;
+    // Connect when voting or decision is in progress
+    if (votingStatus !== 'in_progress' && decisionStatus !== 'in_progress') return;
 
     const ws = createVotingWebSocket(sessionId);
     wsRef.current = ws;
@@ -187,6 +217,18 @@ export function SessionDetail() {
         fetchSession();
       } else if (message.type === 'voting_error') {
         setVotingStatus('failed');
+      } else if (message.type === 'decision_started') {
+        setDecisionStatus('in_progress');
+        setDecisionLoading(true);
+      } else if (message.type === 'decision_complete') {
+        setDecisionStatus('completed');
+        setDecision(message.data);
+        setDecisionLoading(false);
+        fetchSession();
+      } else if (message.type === 'decision_error') {
+        setDecisionStatus('failed');
+        setDecisionError(message.data.error);
+        setDecisionLoading(false);
       }
     };
 
@@ -201,7 +243,7 @@ export function SessionDetail() {
     return () => {
       ws.close();
     };
-  }, [sessionId, votingStatus, fetchVotes, fetchSession]);
+  }, [sessionId, votingStatus, decisionStatus, fetchVotes, fetchSession]);
 
   const handleStartResearch = async () => {
     if (!sessionId) return;
@@ -236,6 +278,29 @@ export function SessionDetail() {
       console.error('Failed to start review:', err);
     } finally {
       setVotingLoading(false);
+    }
+  };
+
+  const handleGenerateDecision = async () => {
+    if (!sessionId) return;
+
+    setDecisionLoading(true);
+    setDecisionError(null);
+    setDecisionStatus('in_progress');
+
+    try {
+      const result = await generateDecision(sessionId);
+      if (result.decision) {
+        setDecision(result.decision);
+        setDecisionStatus('completed');
+      }
+      fetchSession();
+    } catch (err) {
+      console.error('Failed to generate decision:', err);
+      setDecisionError(err instanceof Error ? err.message : 'Failed to generate decision');
+      setDecisionStatus('failed');
+    } finally {
+      setDecisionLoading(false);
     }
   };
 
@@ -551,26 +616,69 @@ export function SessionDetail() {
               </Card>
             )}
 
-            {/* Next Step */}
+            {/* Decision Section */}
             {votingCompleted && (
-              <Card className="mt-4">
-                <CardHeader>
-                  <CardTitle className="text-lg">Next Step</CardTitle>
-                  <CardDescription>
-                    {conflictsDetected
-                      ? 'Conflicts detected. Ready for resolution phase.'
-                      : 'Voting complete! Ready for final decision.'}
-                  </CardDescription>
-                </CardHeader>
-                <CardContent>
-                  <Button className="w-full" disabled>
-                    <Play className="w-4 h-4 mr-2" />
-                    {conflictsDetected
-                      ? 'Start Resolution (Coming in Phase 4)'
-                      : 'Generate Decision (Coming in Phase 5)'}
+              <div className="mt-6 space-y-4">
+                {/* Show decision if available */}
+                {(decision || decisionStatus === 'in_progress' || decisionError) && (
+                  <DecisionCard
+                    decision={decision}
+                    isLoading={decisionStatus === 'in_progress' || decisionLoading}
+                    error={decisionError || undefined}
+                  />
+                )}
+
+                {/* Generate Decision Button - only show if no decision yet */}
+                {!decision && decisionStatus !== 'in_progress' && !decisionError && (
+                  <Card>
+                    <CardHeader>
+                      <CardTitle className="text-lg">Final Decision</CardTitle>
+                      <CardDescription>
+                        {conflictsDetected
+                          ? 'Conflicts detected. Resolution recommended before final decision.'
+                          : 'All stakeholders have voted. Ready to generate the final GO/NO-GO decision.'}
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      <Button
+                        className="w-full"
+                        onClick={handleGenerateDecision}
+                        disabled={decisionLoading}
+                      >
+                        {decisionLoading ? (
+                          <>
+                            <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                            Generating Decision...
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-4 h-4 mr-2" />
+                            Generate Final Decision
+                          </>
+                        )}
+                      </Button>
+                      {conflictsDetected && (
+                        <p className="text-sm text-amber-600 mt-2 text-center">
+                          Note: Stakeholder conflicts exist. Decision will account for disagreements.
+                        </p>
+                      )}
+                    </CardContent>
+                  </Card>
+                )}
+
+                {/* Retry button if decision failed */}
+                {decisionError && (
+                  <Button
+                    className="w-full"
+                    variant="outline"
+                    onClick={handleGenerateDecision}
+                    disabled={decisionLoading}
+                  >
+                    <RefreshCw className="w-4 h-4 mr-2" />
+                    Retry Decision Generation
                   </Button>
-                </CardContent>
-              </Card>
+                )}
+              </div>
             )}
           </div>
         )}

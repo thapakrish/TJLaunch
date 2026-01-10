@@ -16,6 +16,7 @@ from app.schemas.vote import (
     VotingStatus,
 )
 from app.agents.stakeholders import run_stakeholder_voting, detect_conflicts, STAKEHOLDER_INFO
+from app.agents.synthesis_agent import generate_final_decision
 
 router = APIRouter()
 
@@ -339,4 +340,159 @@ async def get_stakeholders():
             }
             for agent_id, info in STAKEHOLDER_INFO.items()
         ]
+    }
+
+
+@router.post("/{session_id}/generate-decision")
+async def generate_decision(session_id: str):
+    """Generate the final GO/NO-GO decision based on stakeholder votes."""
+    db = get_database()
+
+    # Check session exists
+    session_doc = await db.sessions.find_one({"session_id": session_id})
+    if not session_doc:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    # Check if votes exist
+    votes_cursor = db.stakeholder_votes.find({"session_id": session_id, "round": 1})
+    votes = []
+    async for vote_doc in votes_cursor:
+        votes.append(StakeholderVote(
+            stakeholder_name=vote_doc["stakeholder_name"],
+            stakeholder_role=vote_doc["stakeholder_role"],
+            agent_id=vote_doc["agent_id"],
+            vote=vote_doc["vote"],
+            score=vote_doc["score"],
+            confidence=vote_doc["confidence"],
+            summary=vote_doc["summary"],
+            key_strengths=vote_doc.get("key_strengths", []),
+            key_concerns=vote_doc.get("key_concerns", []),
+            requirements=vote_doc.get("requirements", []),
+            recommendation=vote_doc.get("recommendation", ""),
+        ))
+
+    if len(votes) < 4:
+        raise HTTPException(
+            status_code=400,
+            detail="All stakeholders must vote before generating decision"
+        )
+
+    # Check if decision already exists
+    if session_doc.get("final_decision"):
+        return {
+            "status": "already_completed",
+            "decision": session_doc["final_decision"],
+        }
+
+    # Update status to generating
+    await db.sessions.update_one(
+        {"session_id": session_id},
+        {
+            "$set": {
+                "pipeline.current_stage": "generating_decision",
+                "updated_at": datetime.utcnow(),
+            }
+        },
+    )
+
+    # Broadcast that decision generation started
+    await manager.broadcast(session_id, {
+        "type": "decision_started",
+        "data": {"message": "Generating final decision..."},
+    })
+
+    # Extract location context
+    location = session_doc.get("target_location", {})
+    site = session_doc.get("site_details", {})
+
+    target_location = f"{location.get('address', 'Unknown')}, {location.get('city', '')}, {location.get('state', '')}"
+    site_details = f"Square footage: {site.get('square_footage')}, Parking: {site.get('parking_spaces')}, Lease rate: ${site.get('lease_rate_sqft')}/sqft"
+
+    try:
+        # Generate the final decision
+        decision = await generate_final_decision(
+            votes=votes,
+            target_location=target_location,
+            site_details=site_details,
+        )
+
+        # Store decision in session
+        now = datetime.utcnow()
+        await db.sessions.update_one(
+            {"session_id": session_id},
+            {
+                "$set": {
+                    "status": SessionStatus.DECIDED.value,
+                    "updated_at": now,
+                    "final_decision": decision,
+                    "pipeline.decision_completed_at": now,
+                    "pipeline.current_stage": "decision_complete",
+                }
+            },
+        )
+
+        # Broadcast decision complete
+        await manager.broadcast(session_id, {
+            "type": "decision_complete",
+            "data": decision,
+        })
+
+        return {
+            "status": "completed",
+            "decision": decision,
+        }
+
+    except Exception as e:
+        print(f"Decision generation failed for session {session_id}: {e}")
+        import traceback
+        traceback.print_exc()
+
+        await db.sessions.update_one(
+            {"session_id": session_id},
+            {
+                "$set": {
+                    "pipeline.current_stage": "decision_failed",
+                    "pipeline.decision_error": str(e),
+                }
+            },
+        )
+
+        # Broadcast error
+        await manager.broadcast(session_id, {
+            "type": "decision_error",
+            "data": {"error": str(e)},
+        })
+
+        raise HTTPException(status_code=500, detail=f"Failed to generate decision: {e}")
+
+
+@router.get("/{session_id}/decision")
+async def get_decision(session_id: str):
+    """Get the final decision for a session."""
+    db = get_database()
+
+    session_doc = await db.sessions.find_one({"session_id": session_id})
+    if not session_doc:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    final_decision = session_doc.get("final_decision")
+
+    if not final_decision:
+        pipeline = session_doc.get("pipeline", {})
+        current_stage = pipeline.get("current_stage", "")
+
+        if current_stage == "generating_decision":
+            return {"status": "in_progress", "decision": None}
+        elif current_stage == "decision_failed":
+            return {
+                "status": "failed",
+                "decision": None,
+                "error": pipeline.get("decision_error"),
+            }
+        else:
+            return {"status": "pending", "decision": None}
+
+    return {
+        "status": "completed",
+        "decision": final_decision,
     }

@@ -317,3 +317,52 @@ export function createVotingWebSocket(sessionId: string): WebSocket {
   const wsPort = '8000'; // Backend port
   return new WebSocket(`${wsProtocol}//${wsHost}:${wsPort}/api/sessions/${sessionId}/stream`);
 }
+
+// ============================================================================
+// Decision API (Phase 5)
+// ============================================================================
+
+export interface FinalDecision {
+  decision: 'GO' | 'NO_GO' | 'CONDITIONAL';
+  score: number;  // Can be float
+  confidence: number;  // Can be float
+  summary: string;
+  rationale: string;
+  conditions: string[];
+  next_steps: string[];
+  risks_accepted: string[];
+  stakeholder_alignment: {
+    aligned: string[];
+    conditional: string[];
+    opposed: string[];
+  };
+}
+
+export interface DecisionResponse {
+  status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'already_completed';
+  decision: FinalDecision | null;
+  error?: string;
+}
+
+export async function generateDecision(sessionId: string): Promise<DecisionResponse> {
+  const response = await fetch(`${API_BASE}/sessions/${sessionId}/generate-decision`, {
+    method: 'POST',
+  });
+
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({ detail: 'Failed to generate decision' }));
+    throw new Error(error.detail || 'Failed to generate decision');
+  }
+
+  return response.json();
+}
+
+export async function getDecision(sessionId: string): Promise<DecisionResponse> {
+  const response = await fetch(`${API_BASE}/sessions/${sessionId}/decision`);
+
+  if (!response.ok) {
+    throw new Error('Failed to fetch decision');
+  }
+
+  return response.json();
+}

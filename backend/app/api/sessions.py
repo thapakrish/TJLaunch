@@ -16,6 +16,7 @@ from app.schemas.session import (
     TargetLocation,
     SiteDetails,
     PipelineState,
+    FinalDecision,
 )
 from app.schemas.research import ResearchData, ResearchResponse
 from app.agents.research_agent import run_research
@@ -135,6 +136,22 @@ async def get_session(session_id: str):
     if not doc:
         raise HTTPException(status_code=404, detail="Session not found")
 
+    # Parse final_decision if it exists
+    final_decision = None
+    if doc.get("final_decision"):
+        try:
+            final_decision = FinalDecision(**doc["final_decision"])
+        except Exception as e:
+            print(f"Error parsing final_decision: {e}")
+            # Fall back to raw dict with required fields
+            fd = doc["final_decision"]
+            final_decision = FinalDecision(
+                decision=fd.get("decision", "CONDITIONAL"),
+                score=fd.get("score", 50),
+                confidence=fd.get("confidence", 50),
+                summary=fd.get("summary", ""),
+            )
+
     return SessionDetail(
         session_id=doc["session_id"],
         status=SessionStatus(doc["status"]),
@@ -144,7 +161,7 @@ async def get_session(session_id: str):
         site_details=SiteDetails(**doc["site_details"]),
         additional_context=doc.get("additional_context"),
         pipeline=PipelineState(**doc.get("pipeline", {})),
-        final_decision=doc.get("final_decision"),
+        final_decision=final_decision,
     )
 
 

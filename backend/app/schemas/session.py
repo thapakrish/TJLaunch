@@ -58,13 +58,24 @@ class PipelineState(BaseModel):
     current_stage: Optional[str] = None
 
 
+class StakeholderAlignment(BaseModel):
+    """Stakeholder alignment summary."""
+    aligned: List[str] = Field(default_factory=list)
+    conditional: List[str] = Field(default_factory=list)
+    opposed: List[str] = Field(default_factory=list)
+
+
 class FinalDecision(BaseModel):
     """Final decision output."""
     decision: str = Field(..., description="GO, NO_GO, or CONDITIONAL")
-    score: int = Field(..., ge=0, le=100)
-    confidence: int = Field(..., ge=0, le=100)
-    conditions: List[str] = Field(default_factory=list)
+    score: float = Field(..., ge=0, le=100)
+    confidence: float = Field(..., ge=0, le=100)
     summary: str = Field(..., description="Decision summary")
+    rationale: str = Field(default="", description="Detailed reasoning")
+    conditions: List[str] = Field(default_factory=list)
+    next_steps: List[str] = Field(default_factory=list)
+    risks_accepted: List[str] = Field(default_factory=list)
+    stakeholder_alignment: Optional[StakeholderAlignment] = None
 
 
 class SessionDetail(BaseModel):
