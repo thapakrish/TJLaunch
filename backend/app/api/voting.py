@@ -1,0 +1,342 @@
+"""Voting endpoints and WebSocket handler for stakeholder review."""
+
+import asyncio
+import json
+from datetime import datetime
+from typing import List, Dict, Any
+
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+
+from app.db.mongodb import get_database
+from app.schemas.session import SessionStatus
+from app.schemas.vote import (
+    StakeholderVote,
+    StakeholderVoteDocument,
+    AgentEvent,
+    VotingStatus,
+)
+from app.agents.stakeholders import run_stakeholder_voting, detect_conflicts, STAKEHOLDER_INFO
+
+router = APIRouter()
+
+# Store active WebSocket connections per session
+active_connections: Dict[str, List[WebSocket]] = {}
+
+
+class ConnectionManager:
+    """Manage WebSocket connections per session."""
+
+    def __init__(self):
+        self.active_connections: Dict[str, List[WebSocket]] = {}
+
+    async def connect(self, websocket: WebSocket, session_id: str):
+        await websocket.accept()
+        if session_id not in self.active_connections:
+            self.active_connections[session_id] = []
+        self.active_connections[session_id].append(websocket)
+
+    def disconnect(self, websocket: WebSocket, session_id: str):
+        if session_id in self.active_connections:
+            if websocket in self.active_connections[session_id]:
+                self.active_connections[session_id].remove(websocket)
+            if not self.active_connections[session_id]:
+                del self.active_connections[session_id]
+
+    async def broadcast(self, session_id: str, message: dict):
+        if session_id in self.active_connections:
+            disconnected = []
+            for connection in self.active_connections[session_id]:
+                try:
+                    await connection.send_json(message)
+                except Exception:
+                    disconnected.append(connection)
+            # Clean up disconnected
+            for conn in disconnected:
+                self.disconnect(conn, session_id)
+
+
+manager = ConnectionManager()
+
+
+@router.websocket("/{session_id}/stream")
+async def websocket_endpoint(websocket: WebSocket, session_id: str):
+    """WebSocket endpoint for streaming agent events."""
+    await manager.connect(websocket, session_id)
+    try:
+        while True:
+            # Keep connection alive, wait for messages
+            data = await websocket.receive_text()
+            # Echo back or handle commands if needed
+            if data == "ping":
+                await websocket.send_text("pong")
+    except WebSocketDisconnect:
+        manager.disconnect(websocket, session_id)
+
+
+async def broadcast_agent_event(event: AgentEvent):
+    """Broadcast an agent event to all connected clients."""
+    await manager.broadcast(
+        event.session_id,
+        {
+            "type": "agent_event",
+            "data": {
+                "agent_id": event.agent_id,
+                "agent_name": event.agent_name,
+                "agent_role": event.agent_role,
+                "event_type": event.event_type.value,
+                "content": event.content,
+                "timestamp": event.timestamp.isoformat(),
+                "completion": event.completion,
+            },
+        },
+    )
+
+    # Also store event in MongoDB for replay
+    db = get_database()
+    await db.agent_events.insert_one({
+        "session_id": event.session_id,
+        "agent_id": event.agent_id,
+        "agent_name": event.agent_name,
+        "agent_role": event.agent_role,
+        "event_type": event.event_type.value,
+        "content": event.content,
+        "timestamp": event.timestamp,
+        "completion": event.completion,
+    })
+
+
+async def _run_voting_task(session_id: str, session_doc: dict):
+    """Background task to run stakeholder voting."""
+    db = get_database()
+
+    try:
+        # Extract context
+        location = session_doc.get("target_location", {})
+        site = session_doc.get("site_details", {})
+
+        # Get research data
+        research_doc = await db.research_data.find_one({"session_id": session_id})
+        if not research_doc:
+            raise ValueError("Research not completed for this session")
+
+        # Format context for agents
+        target_location = f"{location.get('address', 'Unknown')}, {location.get('city', '')}, {location.get('state', '')}"
+
+        site_details = json.dumps({
+            "square_footage": site.get("square_footage"),
+            "parking_spaces": site.get("parking_spaces"),
+            "lease_rate_sqft": site.get("lease_rate_sqft"),
+            "additional_context": session_doc.get("additional_context", ""),
+        }, indent=2)
+
+        # Simplify research data for context
+        research_doc.pop("_id", None)
+        research_data = json.dumps(research_doc, indent=2, default=str)
+
+        # Run all stakeholders in parallel
+        votes = await run_stakeholder_voting(
+            session_id=session_id,
+            target_location=target_location,
+            site_details=site_details,
+            research_data=research_data,
+            on_event=broadcast_agent_event,
+        )
+
+        # Store votes in MongoDB
+        now = datetime.utcnow()
+        for vote in votes:
+            vote_doc = {
+                "session_id": session_id,
+                "stakeholder_name": vote.stakeholder_name,
+                "stakeholder_role": vote.stakeholder_role,
+                "agent_id": vote.agent_id,
+                "round": 1,
+                "vote": vote.vote.value,
+                "score": vote.score,
+                "confidence": vote.confidence,
+                "summary": vote.summary,
+                "key_strengths": vote.key_strengths,
+                "key_concerns": [c.model_dump() if hasattr(c, 'model_dump') else c for c in vote.key_concerns],
+                "requirements": [r.model_dump() if hasattr(r, 'model_dump') else r for r in vote.requirements],
+                "recommendation": vote.recommendation,
+                "created_at": now,
+                "overridden": False,
+            }
+            await db.stakeholder_votes.replace_one(
+                {"session_id": session_id, "agent_id": vote.agent_id, "round": 1},
+                vote_doc,
+                upsert=True,
+            )
+
+        # Check for conflicts
+        conflicts_detected = detect_conflicts(votes)
+
+        # Update session status
+        await db.sessions.update_one(
+            {"session_id": session_id},
+            {
+                "$set": {
+                    "status": SessionStatus.REVIEWING.value,
+                    "updated_at": now,
+                    "pipeline.voting_completed_at": now,
+                    "pipeline.current_stage": "voting_complete",
+                    "pipeline.conflicts_detected": conflicts_detected,
+                }
+            },
+        )
+
+        # Broadcast completion
+        await manager.broadcast(session_id, {
+            "type": "voting_complete",
+            "data": {
+                "votes": [
+                    {
+                        "agent_id": v.agent_id,
+                        "vote": v.vote.value,
+                        "score": v.score,
+                    }
+                    for v in votes
+                ],
+                "conflicts_detected": conflicts_detected,
+            },
+        })
+
+    except Exception as e:
+        print(f"Voting failed for session {session_id}: {e}")
+        import traceback
+        traceback.print_exc()
+
+        await db.sessions.update_one(
+            {"session_id": session_id},
+            {
+                "$set": {
+                    "pipeline.current_stage": "voting_failed",
+                    "pipeline.voting_error": str(e),
+                }
+            },
+        )
+
+        # Broadcast error
+        await manager.broadcast(session_id, {
+            "type": "voting_error",
+            "data": {"error": str(e)},
+        })
+
+
+@router.post("/{session_id}/start-review")
+async def start_review(session_id: str):
+    """Start the stakeholder review phase."""
+    db = get_database()
+
+    # Get session
+    doc = await db.sessions.find_one({"session_id": session_id})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    # Check if research is complete
+    research = await db.research_data.find_one({"session_id": session_id})
+    if not research:
+        raise HTTPException(
+            status_code=400,
+            detail="Research must be completed before starting review"
+        )
+
+    # Check if voting already done
+    existing_votes = await db.stakeholder_votes.count_documents({"session_id": session_id})
+    if existing_votes > 0:
+        return {
+            "status": "already_completed",
+            "message": "Voting already completed for this session",
+            "session_id": session_id,
+        }
+
+    # Update session status
+    await db.sessions.update_one(
+        {"session_id": session_id},
+        {
+            "$set": {
+                "status": SessionStatus.REVIEWING.value,
+                "updated_at": datetime.utcnow(),
+                "pipeline.current_stage": "voting",
+            }
+        },
+    )
+
+    # Start voting in background
+    asyncio.create_task(_run_voting_task(session_id, doc))
+
+    return {
+        "status": "started",
+        "message": "Stakeholder review started",
+        "session_id": session_id,
+        "stakeholders": list(STAKEHOLDER_INFO.keys()),
+    }
+
+
+@router.get("/{session_id}/votes", response_model=VotingStatus)
+async def get_votes(session_id: str):
+    """Get voting status and results for a session."""
+    db = get_database()
+
+    # Check session exists
+    session_doc = await db.sessions.find_one({"session_id": session_id})
+    if not session_doc:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    # Get votes
+    votes_cursor = db.stakeholder_votes.find({"session_id": session_id, "round": 1})
+    votes = []
+    async for vote_doc in votes_cursor:
+        votes.append(StakeholderVote(
+            stakeholder_name=vote_doc["stakeholder_name"],
+            stakeholder_role=vote_doc["stakeholder_role"],
+            agent_id=vote_doc["agent_id"],
+            vote=vote_doc["vote"],
+            score=vote_doc["score"],
+            confidence=vote_doc["confidence"],
+            summary=vote_doc["summary"],
+            key_strengths=vote_doc.get("key_strengths", []),
+            key_concerns=vote_doc.get("key_concerns", []),
+            requirements=vote_doc.get("requirements", []),
+            recommendation=vote_doc.get("recommendation", ""),
+        ))
+
+    # Determine status
+    pipeline = session_doc.get("pipeline", {})
+    current_stage = pipeline.get("current_stage", "")
+
+    if current_stage == "voting":
+        status = "in_progress"
+    elif current_stage == "voting_failed":
+        status = "failed"
+    elif len(votes) == 4:
+        status = "completed"
+    elif len(votes) > 0:
+        status = "in_progress"
+    else:
+        status = "pending"
+
+    return VotingStatus(
+        session_id=session_id,
+        status=status,
+        votes=votes,
+        conflicts_detected=pipeline.get("conflicts_detected", False),
+        error=pipeline.get("voting_error"),
+    )
+
+
+@router.get("/{session_id}/stakeholders")
+async def get_stakeholders():
+    """Get stakeholder information."""
+    return {
+        "stakeholders": [
+            {
+                "agent_id": agent_id,
+                "name": info["name"],
+                "role": info["role"],
+                "color": info["color"],
+                "avatar": info["avatar"],
+            }
+            for agent_id, info in STAKEHOLDER_INFO.items()
+        ]
+    }

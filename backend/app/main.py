@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import CORS_ORIGINS, APP_NAME
 from app.db.mongodb import connect_to_mongodb, close_mongodb_connection, create_indexes
 from app.api import sessions
+from app.api import voting
 
 
 @asynccontextmanager
@@ -39,6 +40,7 @@ app.add_middleware(
 
 # Include routers
 app.include_router(sessions.router, prefix="/api/sessions", tags=["Sessions"])
+app.include_router(voting.router, prefix="/api/sessions", tags=["Voting"])
 
 
 @app.get("/health")

@@ -1,13 +1,20 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { AgentCard } from '@/components/AgentCard';
 import {
   getSession,
   startResearch,
   getResearch,
+  startReview,
+  getVotes,
+  createVotingWebSocket,
   type Session,
   type ResearchData,
+  type StakeholderVote,
+  type AgentEvent,
+  type VotingStatus,
 } from '@/lib/api';
 import {
   ArrowLeft,
@@ -25,6 +32,7 @@ import {
   CheckCircle,
   AlertCircle,
   RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
 
 const statusColors: Record<string, string> = {
@@ -36,6 +44,14 @@ const statusColors: Record<string, string> = {
   completed: 'bg-green-100 text-green-800',
 };
 
+// Default stakeholder info
+const STAKEHOLDERS = [
+  { agent_id: 'martha_chen', name: 'Martha Chen', role: 'VP of Real Estate', color: 'blue', avatar: 'M' },
+  { agent_id: 'derek_thompson', name: 'Derek Thompson', role: 'COO', color: 'green', avatar: 'D' },
+  { agent_id: 'priya_sharma', name: 'Priya Sharma', role: 'Finance Director', color: 'amber', avatar: 'P' },
+  { agent_id: 'marcus_williams', name: 'Marcus Williams', role: 'VP Brand', color: 'purple', avatar: 'M' },
+];
+
 export function SessionDetail() {
   const { sessionId } = useParams<{ sessionId: string }>();
   const [session, setSession] = useState<Session | null>(null);
@@ -44,6 +60,16 @@ export function SessionDetail() {
   const [loading, setLoading] = useState(true);
   const [researchLoading, setResearchLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Voting state
+  const [votingStatus, setVotingStatus] = useState<string>('pending');
+  const [votes, setVotes] = useState<StakeholderVote[]>([]);
+  const [agentStatuses, setAgentStatuses] = useState<Record<string, 'waiting' | 'thinking' | 'completed' | 'error'>>({});
+  const [agentEvents, setAgentEvents] = useState<Record<string, AgentEvent>>({});
+  const [conflictsDetected, setConflictsDetected] = useState(false);
+  const [votingLoading, setVotingLoading] = useState(false);
+
+  const wsRef = useRef<WebSocket | null>(null);
 
   const fetchSession = useCallback(async () => {
     if (!sessionId) return;
@@ -73,10 +99,38 @@ export function SessionDetail() {
     }
   }, [sessionId]);
 
+  const fetchVotes = useCallback(async () => {
+    if (!sessionId) return;
+
+    try {
+      const data = await getVotes(sessionId);
+      setVotingStatus(data.status);
+      setVotes(data.votes);
+      setConflictsDetected(data.conflicts_detected);
+
+      // Update agent statuses based on votes
+      const newStatuses: Record<string, 'waiting' | 'thinking' | 'completed' | 'error'> = {};
+      for (const stakeholder of STAKEHOLDERS) {
+        const vote = data.votes.find(v => v.agent_id === stakeholder.agent_id);
+        if (vote) {
+          newStatuses[stakeholder.agent_id] = 'completed';
+        } else if (data.status === 'in_progress') {
+          newStatuses[stakeholder.agent_id] = agentStatuses[stakeholder.agent_id] || 'thinking';
+        } else {
+          newStatuses[stakeholder.agent_id] = 'waiting';
+        }
+      }
+      setAgentStatuses(prev => ({ ...prev, ...newStatuses }));
+    } catch (err) {
+      console.error('Failed to fetch votes:', err);
+    }
+  }, [sessionId, agentStatuses]);
+
   useEffect(() => {
     fetchSession();
     fetchResearch();
-  }, [fetchSession, fetchResearch]);
+    fetchVotes();
+  }, [fetchSession, fetchResearch, fetchVotes]);
 
   // Poll for research completion
   useEffect(() => {
@@ -89,6 +143,66 @@ export function SessionDetail() {
     }
   }, [researchStatus, fetchResearch, fetchSession]);
 
+  // WebSocket connection for voting
+  useEffect(() => {
+    if (!sessionId || votingStatus !== 'in_progress') return;
+
+    const ws = createVotingWebSocket(sessionId);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      console.log('WebSocket connected');
+    };
+
+    ws.onmessage = (event) => {
+      const message = JSON.parse(event.data);
+
+      if (message.type === 'agent_event') {
+        const agentEvent = message.data as AgentEvent;
+
+        // Update agent status based on event
+        setAgentStatuses(prev => ({
+          ...prev,
+          [agentEvent.agent_id]:
+            agentEvent.event_type === 'started' || agentEvent.event_type === 'thinking' ? 'thinking' :
+            agentEvent.event_type === 'completed' ? 'completed' :
+            agentEvent.event_type === 'error' ? 'error' : prev[agentEvent.agent_id],
+        }));
+
+        // Store latest event for each agent
+        setAgentEvents(prev => ({
+          ...prev,
+          [agentEvent.agent_id]: agentEvent,
+        }));
+
+        // If completed, add vote
+        if (agentEvent.event_type === 'completed' && agentEvent.completion) {
+          // Refetch votes to get full data
+          fetchVotes();
+        }
+      } else if (message.type === 'voting_complete') {
+        setVotingStatus('completed');
+        setConflictsDetected(message.data.conflicts_detected);
+        fetchVotes();
+        fetchSession();
+      } else if (message.type === 'voting_error') {
+        setVotingStatus('failed');
+      }
+    };
+
+    ws.onerror = (err) => {
+      console.error('WebSocket error:', err);
+    };
+
+    ws.onclose = () => {
+      console.log('WebSocket closed');
+    };
+
+    return () => {
+      ws.close();
+    };
+  }, [sessionId, votingStatus, fetchVotes, fetchSession]);
+
   const handleStartResearch = async () => {
     if (!sessionId) return;
 
@@ -96,12 +210,32 @@ export function SessionDetail() {
     try {
       await startResearch(sessionId);
       setResearchStatus('in_progress');
-      // Start polling
       setTimeout(fetchResearch, 1000);
     } catch (err) {
       console.error('Failed to start research:', err);
     } finally {
       setResearchLoading(false);
+    }
+  };
+
+  const handleStartReview = async () => {
+    if (!sessionId) return;
+
+    setVotingLoading(true);
+    try {
+      await startReview(sessionId);
+      setVotingStatus('in_progress');
+
+      // Initialize all agents as thinking
+      const initialStatuses: Record<string, 'waiting' | 'thinking' | 'completed' | 'error'> = {};
+      for (const s of STAKEHOLDERS) {
+        initialStatuses[s.agent_id] = 'thinking';
+      }
+      setAgentStatuses(initialStatuses);
+    } catch (err) {
+      console.error('Failed to start review:', err);
+    } finally {
+      setVotingLoading(false);
     }
   };
 
@@ -136,6 +270,7 @@ export function SessionDetail() {
   }
 
   const researchCompleted = researchStatus === 'completed' && research;
+  const votingCompleted = votingStatus === 'completed' && votes.length === 4;
 
   return (
     <div className="min-h-screen bg-slate-50">
@@ -152,7 +287,7 @@ export function SessionDetail() {
         </div>
       </header>
 
-      <main className="container mx-auto px-4 py-8 max-w-5xl">
+      <main className="container mx-auto px-4 py-8 max-w-6xl">
         {/* Location Header */}
         <div className="mb-8">
           <h1 className="text-3xl font-bold mb-2">
@@ -250,7 +385,7 @@ export function SessionDetail() {
           </CardContent>
         </Card>
 
-        {/* Research Section */}
+        {/* Research Section (collapsed when complete) */}
         {!researchCompleted && (
           <Card className="mb-6">
             <CardHeader>
@@ -263,11 +398,7 @@ export function SessionDetail() {
             </CardHeader>
             <CardContent>
               {researchStatus === 'pending' && (
-                <Button
-                  className="w-full"
-                  onClick={handleStartResearch}
-                  disabled={researchLoading}
-                >
+                <Button className="w-full" onClick={handleStartResearch} disabled={researchLoading}>
                   {researchLoading ? (
                     <>
                       <Loader2 className="w-4 h-4 mr-2 animate-spin" />
@@ -287,291 +418,160 @@ export function SessionDetail() {
                   <div className="text-center">
                     <Loader2 className="w-8 h-8 animate-spin text-blue-500 mx-auto mb-4" />
                     <p className="text-slate-600">Gathering market data...</p>
-                    <p className="text-sm text-slate-400 mt-1">This may take a few moments</p>
                   </div>
-                </div>
-              )}
-
-              {researchStatus === 'failed' && (
-                <div className="text-center py-4">
-                  <AlertCircle className="w-8 h-8 text-red-500 mx-auto mb-2" />
-                  <p className="text-red-600 mb-4">Research failed</p>
-                  <Button variant="outline" onClick={handleStartResearch}>
-                    <RefreshCw className="w-4 h-4 mr-2" />
-                    Retry
-                  </Button>
                 </div>
               )}
             </CardContent>
           </Card>
         )}
 
-        {/* Research Results */}
+        {/* Research Summary (when complete) */}
         {researchCompleted && research && (
-          <div className="space-y-6">
-            <h2 className="text-xl font-bold flex items-center gap-2">
-              <CheckCircle className="w-5 h-5 text-green-500" />
-              Research Results
-            </h2>
-
-            {/* Demographics */}
-            <Card>
-              <CardHeader>
+          <Card className="mb-6 border-green-200">
+            <CardHeader className="pb-2">
+              <div className="flex items-center justify-between">
                 <CardTitle className="text-lg flex items-center gap-2">
-                  <Users className="w-5 h-5 text-blue-500" />
-                  Demographics
+                  <CheckCircle className="w-5 h-5 text-green-500" />
+                  Research Complete
                 </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                  <div>
-                    <p className="text-sm text-slate-500">Population</p>
-                    <p className="text-lg font-semibold">{research.demographics.population.toLocaleString()}</p>
-                  </div>
-                  <div>
-                    <p className="text-sm text-slate-500">Median Income</p>
-                    <p className="text-lg font-semibold">${research.demographics.median_income.toLocaleString()}</p>
-                  </div>
-                  <div>
-                    <p className="text-sm text-slate-500">Median Age</p>
-                    <p className="text-lg font-semibold">{research.demographics.median_age}</p>
-                  </div>
-                  <div>
-                    <p className="text-sm text-slate-500">College Educated</p>
-                    <p className="text-lg font-semibold">{Math.round(research.demographics.education_bachelors_plus * 100)}%</p>
-                  </div>
-                  <div>
-                    <p className="text-sm text-slate-500">Households</p>
-                    <p className="text-lg font-semibold">{research.demographics.households.toLocaleString()}</p>
-                  </div>
-                  <div>
-                    <p className="text-sm text-slate-500">5-Year Growth</p>
-                    <p className="text-lg font-semibold text-green-600">+{Math.round(research.demographics.population_growth_5yr * 100)}%</p>
-                  </div>
+              </div>
+            </CardHeader>
+            <CardContent>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+                <div>
+                  <p className="text-slate-500">Population</p>
+                  <p className="font-semibold">{research.demographics.population.toLocaleString()}</p>
                 </div>
-              </CardContent>
-            </Card>
-
-            {/* Demand Signals */}
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-lg flex items-center gap-2">
-                  <TrendingUp className="w-5 h-5 text-purple-500" />
-                  Community Demand
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
-                  {research.demand_signals.petition_signatures !== null && research.demand_signals.petition_signatures > 0 && (
-                    <div className="p-3 bg-green-50 rounded-lg">
-                      <p className="text-sm text-slate-500">Petition Signatures</p>
-                      <p className="text-xl font-bold text-green-700">
-                        {research.demand_signals.petition_signatures.toLocaleString()}
-                      </p>
-                    </div>
-                  )}
-                  {research.demand_signals.social_media_mentions !== null && (
-                    <div className="p-3 bg-blue-50 rounded-lg">
-                      <p className="text-sm text-slate-500">Social Mentions</p>
-                      <p className="text-xl font-bold text-blue-700">
-                        {research.demand_signals.social_media_mentions.toLocaleString()}
-                      </p>
-                    </div>
-                  )}
-                  {research.demand_signals.press_sentiment && (
-                    <div className="p-3 bg-slate-50 rounded-lg">
-                      <p className="text-sm text-slate-500">Press Sentiment</p>
-                      <p className="text-xl font-bold capitalize">
-                        {research.demand_signals.press_sentiment}
-                      </p>
-                    </div>
-                  )}
+                <div>
+                  <p className="text-slate-500">Median Income</p>
+                  <p className="font-semibold">${research.demographics.median_income.toLocaleString()}</p>
                 </div>
-              </CardContent>
-            </Card>
-
-            {/* Competitors */}
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-lg flex items-center gap-2">
-                  <Store className="w-5 h-5 text-red-500" />
-                  Competition
-                </CardTitle>
-                <CardDescription>
-                  Market saturation: <span className="font-medium">{research.competitor_analysis.market_saturation}</span>
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
-                <div className="space-y-3">
-                  {research.competitor_analysis.competitors.map((comp, idx) => (
-                    <div key={idx} className="flex items-center justify-between p-3 bg-slate-50 rounded-lg">
-                      <div>
-                        <p className="font-medium">{comp.name}</p>
-                        <p className="text-sm text-slate-500">{comp.address}</p>
-                      </div>
-                      <div className="text-right">
-                        <p className="font-medium">{comp.distance_miles} mi</p>
-                        {comp.rating && (
-                          <p className="text-sm text-slate-500">{comp.rating} stars</p>
-                        )}
-                      </div>
-                    </div>
-                  ))}
+                <div>
+                  <p className="text-slate-500">Competitors</p>
+                  <p className="font-semibold">{research.competitor_analysis.total_competitors}</p>
                 </div>
-              </CardContent>
-            </Card>
+                <div>
+                  <p className="text-slate-500">Petition Signatures</p>
+                  <p className="font-semibold">{research.demand_signals.petition_signatures?.toLocaleString() || 'N/A'}</p>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        )}
 
-            {/* Labor Market */}
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-lg flex items-center gap-2">
-                  <Briefcase className="w-5 h-5 text-amber-500" />
-                  Labor Market
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
-                  <div>
-                    <p className="text-sm text-slate-500">Unemployment Rate</p>
-                    <p className="text-lg font-semibold">{(research.labor_market.unemployment_rate * 100).toFixed(1)}%</p>
-                  </div>
-                  <div>
-                    <p className="text-sm text-slate-500">Avg Retail Wage</p>
-                    <p className="text-lg font-semibold">${research.labor_market.retail_wage_avg}/hr</p>
-                  </div>
-                  <div>
-                    <p className="text-sm text-slate-500">Labor Pool</p>
-                    <p className="text-lg font-semibold">{research.labor_market.labor_pool_size}</p>
-                  </div>
-                  {research.labor_market.university_nearby && (
-                    <div className="col-span-2 md:col-span-3">
-                      <p className="text-sm text-slate-500">University Nearby</p>
-                      <p className="font-medium">{research.labor_market.university_name}</p>
-                    </div>
+        {/* Stakeholder Voting Section */}
+        {researchCompleted && (
+          <div className="mb-6">
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-xl font-bold flex items-center gap-2">
+                <Users className="w-5 h-5" />
+                Stakeholder Review
+              </h2>
+              {votingStatus === 'pending' && (
+                <Button onClick={handleStartReview} disabled={votingLoading}>
+                  {votingLoading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                      Starting...
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-4 h-4 mr-2" />
+                      Start Review
+                    </>
                   )}
-                </div>
-              </CardContent>
-            </Card>
-
-            {/* Supply Chain */}
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-lg flex items-center gap-2">
-                  <Truck className="w-5 h-5 text-green-500" />
-                  Supply Chain
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <p className="text-sm text-slate-500">Nearest Distribution Center</p>
-                    <p className="font-medium">{research.supply_chain.nearest_dc.location}</p>
-                    <p className="text-sm text-slate-500">
-                      {research.supply_chain.nearest_dc.distance_miles} miles
-                      {research.supply_chain.nearest_dc.drive_time_minutes &&
-                        ` (~${research.supply_chain.nearest_dc.drive_time_minutes} min drive)`}
-                    </p>
-                  </div>
-                  {research.supply_chain.delivery_frequency && (
-                    <div>
-                      <p className="text-sm text-slate-500">Delivery Frequency</p>
-                      <p className="font-medium">{research.supply_chain.delivery_frequency}</p>
-                    </div>
-                  )}
-                </div>
-              </CardContent>
-            </Card>
-
-            {/* Site Details from Research */}
-            {research.site_details && (
-              <Card>
-                <CardHeader>
-                  <CardTitle className="text-lg flex items-center gap-2">
-                    <Building className="w-5 h-5 text-slate-500" />
-                    Site Assessment
-                  </CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
-                    {research.site_details.building_age_years && (
-                      <div>
-                        <p className="text-sm text-slate-500">Building Age</p>
-                        <p className="font-medium">{research.site_details.building_age_years} years</p>
-                      </div>
-                    )}
-                    {research.site_details.zoning && (
-                      <div>
-                        <p className="text-sm text-slate-500">Zoning</p>
-                        <p className="font-medium">{research.site_details.zoning}</p>
-                      </div>
-                    )}
-                    {research.site_details.hvac_condition && (
-                      <div>
-                        <p className="text-sm text-slate-500">HVAC Condition</p>
-                        <p className="font-medium">{research.site_details.hvac_condition}</p>
-                      </div>
-                    )}
-                    {research.site_details.loading_dock && (
-                      <div>
-                        <p className="text-sm text-slate-500">Loading Dock</p>
-                        <p className="font-medium">{research.site_details.loading_dock}</p>
-                      </div>
-                    )}
-                    {research.site_details.liquor_license_status && (
-                      <div className="col-span-2">
-                        <p className="text-sm text-slate-500">Liquor License</p>
-                        <p className="font-medium">{research.site_details.liquor_license_status}</p>
-                      </div>
-                    )}
-                  </div>
-                </CardContent>
-              </Card>
-            )}
-
-            {/* Comparable Stores */}
-            {research.comparable_stores.length > 0 && (
-              <Card>
-                <CardHeader>
-                  <CardTitle className="text-lg">Comparable Stores</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <div className="space-y-3">
-                    {research.comparable_stores.map((store, idx) => (
-                      <div key={idx} className="flex items-center justify-between p-3 bg-slate-50 rounded-lg">
-                        <div>
-                          <p className="font-medium">{store.location}</p>
-                          <p className="text-sm text-slate-500">{store.address}</p>
-                        </div>
-                        <div className="text-right">
-                          {store.annual_revenue && (
-                            <p className="font-medium text-green-600">
-                              ${(store.annual_revenue / 1000000).toFixed(1)}M/yr
-                            </p>
-                          )}
-                          <p className="text-sm text-slate-500">{store.distance_miles} mi away</p>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </CardContent>
-              </Card>
-            )}
-
-            {/* Next Step: Start Stakeholder Review */}
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-lg">Next Step</CardTitle>
-                <CardDescription>
-                  Research complete! Ready to start stakeholder review.
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
-                <Button className="w-full" disabled>
-                  <Play className="w-4 h-4 mr-2" />
-                  Start Stakeholder Review (Coming in Phase 3)
                 </Button>
-              </CardContent>
-            </Card>
+              )}
+            </div>
+
+            {/* Conflict Banner */}
+            {conflictsDetected && votingCompleted && (
+              <div className="mb-4 p-4 bg-amber-50 border border-amber-200 rounded-lg flex items-center gap-3">
+                <AlertTriangle className="w-5 h-5 text-amber-600" />
+                <div>
+                  <p className="font-medium text-amber-800">Conflict Detected</p>
+                  <p className="text-sm text-amber-600">Stakeholders have significant disagreements. Resolution phase needed.</p>
+                </div>
+              </div>
+            )}
+
+            {/* Agent Cards Grid */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {STAKEHOLDERS.map((stakeholder) => {
+                const vote = votes.find(v => v.agent_id === stakeholder.agent_id);
+                const status = agentStatuses[stakeholder.agent_id] || 'waiting';
+                const latestEvent = agentEvents[stakeholder.agent_id];
+
+                return (
+                  <AgentCard
+                    key={stakeholder.agent_id}
+                    agentId={stakeholder.agent_id}
+                    name={stakeholder.name}
+                    role={stakeholder.role}
+                    color={stakeholder.color}
+                    avatar={stakeholder.avatar}
+                    status={status}
+                    vote={vote}
+                    latestEvent={latestEvent}
+                    thinkingText={status === 'thinking' && latestEvent ? latestEvent.content : undefined}
+                  />
+                );
+              })}
+            </div>
+
+            {/* Vote Summary Bar */}
+            {votingCompleted && votes.length > 0 && (
+              <Card className="mt-4">
+                <CardContent className="py-4">
+                  <div className="flex items-center justify-between">
+                    <div className="flex gap-2">
+                      {votes.map((vote) => (
+                        <div
+                          key={vote.agent_id}
+                          className={`px-3 py-1 rounded text-sm font-medium ${
+                            vote.vote === 'STRONG_APPROVE' || vote.vote === 'APPROVE'
+                              ? 'bg-green-100 text-green-700'
+                              : vote.vote === 'CONDITIONAL'
+                              ? 'bg-amber-100 text-amber-700'
+                              : 'bg-red-100 text-red-700'
+                          }`}
+                        >
+                          {vote.stakeholder_name.split(' ')[0]}: {vote.score}
+                        </div>
+                      ))}
+                    </div>
+                    <div className="text-right">
+                      <p className="text-sm text-slate-500">Average Score</p>
+                      <p className="text-2xl font-bold">
+                        {Math.round(votes.reduce((sum, v) => sum + v.score, 0) / votes.length)}
+                      </p>
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+
+            {/* Next Step */}
+            {votingCompleted && (
+              <Card className="mt-4">
+                <CardHeader>
+                  <CardTitle className="text-lg">Next Step</CardTitle>
+                  <CardDescription>
+                    {conflictsDetected
+                      ? 'Conflicts detected. Ready for resolution phase.'
+                      : 'Voting complete! Ready for final decision.'}
+                  </CardDescription>
+                </CardHeader>
+                <CardContent>
+                  <Button className="w-full" disabled>
+                    <Play className="w-4 h-4 mr-2" />
+                    {conflictsDetected
+                      ? 'Start Resolution (Coming in Phase 4)'
+                      : 'Generate Decision (Coming in Phase 5)'}
+                  </Button>
+                </CardContent>
+              </Card>
+            )}
           </div>
         )}
       </main>

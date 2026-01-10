@@ -216,3 +216,104 @@ export async function getResearch(sessionId: string): Promise<ResearchResponse> 
 
   return response.json();
 }
+
+// ============================================================================
+// Voting API (Phase 3)
+// ============================================================================
+
+export interface Concern {
+  issue: string;
+  severity: string;
+  evidence: string;
+  mitigation: string | null;
+}
+
+export interface Requirement {
+  requirement: string;
+  owner: string;
+  deadline: string | null;
+}
+
+export interface StakeholderVote {
+  stakeholder_name: string;
+  stakeholder_role: string;
+  agent_id: string;
+  vote: 'STRONG_APPROVE' | 'APPROVE' | 'CONDITIONAL' | 'REJECT';
+  score: number;
+  confidence: number;
+  summary: string;
+  key_strengths: string[];
+  key_concerns: Concern[];
+  requirements: Requirement[];
+  recommendation: string;
+}
+
+export interface VotingStatus {
+  session_id: string;
+  status: 'pending' | 'in_progress' | 'completed' | 'failed';
+  votes: StakeholderVote[];
+  conflicts_detected: boolean;
+  error?: string;
+}
+
+export interface StakeholderInfo {
+  agent_id: string;
+  name: string;
+  role: string;
+  color: string;
+  avatar: string;
+}
+
+export interface AgentEvent {
+  agent_id: string;
+  agent_name: string;
+  agent_role: string;
+  event_type: 'started' | 'thinking' | 'tool_call' | 'tool_result' | 'completed' | 'error';
+  content: string;
+  timestamp: string;
+  completion?: {
+    vote: string;
+    score: number;
+    confidence: number;
+  };
+}
+
+export async function startReview(sessionId: string): Promise<{ status: string; message: string }> {
+  const response = await fetch(`${API_BASE}/sessions/${sessionId}/start-review`, {
+    method: 'POST',
+  });
+
+  if (!response.ok) {
+    throw new Error('Failed to start review');
+  }
+
+  return response.json();
+}
+
+export async function getVotes(sessionId: string): Promise<VotingStatus> {
+  const response = await fetch(`${API_BASE}/sessions/${sessionId}/votes`);
+
+  if (!response.ok) {
+    throw new Error('Failed to fetch votes');
+  }
+
+  return response.json();
+}
+
+export async function getStakeholders(): Promise<{ stakeholders: StakeholderInfo[] }> {
+  const response = await fetch(`${API_BASE}/sessions/any/stakeholders`);
+
+  if (!response.ok) {
+    throw new Error('Failed to fetch stakeholders');
+  }
+
+  return response.json();
+}
+
+// WebSocket connection helper
+export function createVotingWebSocket(sessionId: string): WebSocket {
+  const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsHost = window.location.hostname;
+  const wsPort = '8000'; // Backend port
+  return new WebSocket(`${wsProtocol}//${wsHost}:${wsPort}/api/sessions/${sessionId}/stream`);
+}
