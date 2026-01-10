@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, BackgroundTasks
 
 from app.db.mongodb import get_database
 from app.schemas.session import (
@@ -17,6 +17,8 @@ from app.schemas.session import (
     SiteDetails,
     PipelineState,
 )
+from app.schemas.research import ResearchData, ResearchResponse
+from app.agents.research_agent import run_research
 
 router = APIRouter()
 
@@ -164,3 +166,154 @@ async def delete_session(session_id: str):
     await db.research_data.delete_one({"session_id": session_id})
 
     return {"message": "Session deleted", "session_id": session_id}
+
+
+# ============================================================================
+# Research Endpoints (Phase 2)
+# ============================================================================
+
+
+async def _run_research_task(session_id: str, session_doc: dict):
+    """Background task to run research for a session."""
+    db = get_database()
+
+    try:
+        # Extract location info
+        location = session_doc.get("target_location", {})
+        site = session_doc.get("site_details", {})
+
+        # Run research agent
+        research = await run_research(
+            session_id=session_id,
+            address=location.get("address", ""),
+            city=location.get("city"),
+            state=location.get("state"),
+            square_footage=site.get("square_footage"),
+        )
+
+        # Store research results
+        research_doc = research.model_dump()
+        research_doc["_id"] = session_id  # Use session_id as _id for upsert
+
+        await db.research_data.replace_one(
+            {"session_id": session_id},
+            research_doc,
+            upsert=True,
+        )
+
+        # Update session status and pipeline
+        now = datetime.utcnow()
+        await db.sessions.update_one(
+            {"session_id": session_id},
+            {
+                "$set": {
+                    "status": SessionStatus.RESEARCHING.value,
+                    "updated_at": now,
+                    "pipeline.research_completed_at": now,
+                    "pipeline.current_stage": "research_complete",
+                }
+            },
+        )
+
+    except Exception as e:
+        # Log error and update session
+        print(f"Research failed for session {session_id}: {e}")
+        await db.sessions.update_one(
+            {"session_id": session_id},
+            {
+                "$set": {
+                    "status": SessionStatus.DRAFT.value,
+                    "pipeline.current_stage": "research_failed",
+                    "pipeline.research_error": str(e),
+                }
+            },
+        )
+
+
+@router.post("/{session_id}/start-research")
+async def start_research(session_id: str, background_tasks: BackgroundTasks):
+    """Start the research phase for a session."""
+    db = get_database()
+
+    # Get session
+    doc = await db.sessions.find_one({"session_id": session_id})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    # Check if research already exists
+    existing_research = await db.research_data.find_one({"session_id": session_id})
+    if existing_research:
+        return {
+            "status": "already_completed",
+            "message": "Research already completed for this session",
+            "session_id": session_id,
+        }
+
+    # Update session status to researching
+    await db.sessions.update_one(
+        {"session_id": session_id},
+        {
+            "$set": {
+                "status": SessionStatus.RESEARCHING.value,
+                "updated_at": datetime.utcnow(),
+                "pipeline.current_stage": "researching",
+            }
+        },
+    )
+
+    # Run research in background
+    background_tasks.add_task(_run_research_task, session_id, doc)
+
+    return {
+        "status": "started",
+        "message": "Research phase started",
+        "session_id": session_id,
+    }
+
+
+@router.get("/{session_id}/research", response_model=ResearchResponse)
+async def get_research(session_id: str):
+    """Get research data for a session."""
+    db = get_database()
+
+    # Check session exists
+    session_doc = await db.sessions.find_one({"session_id": session_id})
+    if not session_doc:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    # Get research data
+    research_doc = await db.research_data.find_one({"session_id": session_id})
+
+    if not research_doc:
+        # Check if research is in progress
+        pipeline = session_doc.get("pipeline", {})
+        current_stage = pipeline.get("current_stage")
+
+        if current_stage == "researching":
+            return ResearchResponse(
+                session_id=session_id,
+                status="in_progress",
+                research=None,
+            )
+        elif current_stage == "research_failed":
+            return ResearchResponse(
+                session_id=session_id,
+                status="failed",
+                research=None,
+                error=pipeline.get("research_error", "Research failed"),
+            )
+        else:
+            return ResearchResponse(
+                session_id=session_id,
+                status="pending",
+                research=None,
+            )
+
+    # Remove MongoDB _id field for Pydantic
+    research_doc.pop("_id", None)
+
+    return ResearchResponse(
+        session_id=session_id,
+        status="completed",
+        research=ResearchData(**research_doc),
+    )

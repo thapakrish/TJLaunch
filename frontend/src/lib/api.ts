@@ -93,3 +93,126 @@ export async function deleteSession(sessionId: string): Promise<void> {
     throw new Error('Failed to delete session');
   }
 }
+
+// ============================================================================
+// Research API (Phase 2)
+// ============================================================================
+
+export interface Demographics {
+  population: number;
+  population_growth_5yr: number;
+  median_income: number;
+  median_age: number;
+  education_bachelors_plus: number;
+  households: number;
+  household_size_avg: number;
+}
+
+export interface DemandSignals {
+  petition_signatures: number | null;
+  petition_url: string | null;
+  social_media_mentions: number | null;
+  social_media_hashtag: string | null;
+  local_press_articles: number | null;
+  press_sentiment: string | null;
+}
+
+export interface Competitor {
+  name: string;
+  address: string;
+  distance_miles: number;
+  rating: number | null;
+  review_count: number | null;
+  price_level: string | null;
+  status: string;
+}
+
+export interface CompetitorAnalysis {
+  competitors: Competitor[];
+  total_competitors: number;
+  market_saturation: string;
+  competitive_advantage: string | null;
+}
+
+export interface ComparableStore {
+  location: string;
+  address: string;
+  distance_miles: number;
+  annual_revenue: number | null;
+  store_size_sqft: number | null;
+  years_open: number | null;
+  demographics_similar: boolean;
+}
+
+export interface LaborMarket {
+  unemployment_rate: number;
+  retail_wage_avg: number;
+  retail_wage_range: { min: number; max: number } | null;
+  labor_pool_size: string;
+  university_nearby: boolean;
+  university_name: string | null;
+  seasonal_workforce: boolean;
+}
+
+export interface DistributionCenter {
+  location: string;
+  distance_miles: number;
+  drive_time_minutes: number | null;
+}
+
+export interface SupplyChain {
+  nearest_dc: DistributionCenter;
+  delivery_frequency: string | null;
+  route_efficiency: string | null;
+  backup_dc: DistributionCenter | null;
+}
+
+export interface SiteResearchDetails {
+  building_age_years: number | null;
+  zoning: string | null;
+  liquor_license_status: string | null;
+  loading_dock: string | null;
+  hvac_condition: string | null;
+  electrical_capacity: string | null;
+}
+
+export interface ResearchData {
+  session_id: string;
+  demographics: Demographics;
+  demand_signals: DemandSignals;
+  competitor_analysis: CompetitorAnalysis;
+  comparable_stores: ComparableStore[];
+  labor_market: LaborMarket;
+  supply_chain: SupplyChain;
+  site_details: SiteResearchDetails | null;
+  fetched_at: string;
+}
+
+export interface ResearchResponse {
+  session_id: string;
+  status: 'pending' | 'in_progress' | 'completed' | 'failed';
+  research: ResearchData | null;
+  error?: string;
+}
+
+export async function startResearch(sessionId: string): Promise<{ status: string; message: string }> {
+  const response = await fetch(`${API_BASE}/sessions/${sessionId}/start-research`, {
+    method: 'POST',
+  });
+
+  if (!response.ok) {
+    throw new Error('Failed to start research');
+  }
+
+  return response.json();
+}
+
+export async function getResearch(sessionId: string): Promise<ResearchResponse> {
+  const response = await fetch(`${API_BASE}/sessions/${sessionId}/research`);
+
+  if (!response.ok) {
+    throw new Error('Failed to fetch research');
+  }
+
+  return response.json();
+}
