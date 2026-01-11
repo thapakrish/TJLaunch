@@ -1,10 +1,13 @@
 """Session CRUD endpoints."""
 
 import uuid
+import json
+import asyncio
 from datetime import datetime
-from typing import Optional
+from typing import Optional, AsyncGenerator
 
 from fastapi import APIRouter, HTTPException, BackgroundTasks
+from fastapi.responses import StreamingResponse
 
 from app.db.mongodb import get_database
 from app.schemas.session import (
@@ -333,4 +336,103 @@ async def get_research(session_id: str):
         session_id=session_id,
         status="completed",
         research=ResearchData(**research_doc),
+    )
+
+
+# ============================================================================
+# SSE Research Streaming Endpoint
+# ============================================================================
+
+
+async def _research_event_generator(session_id: str) -> AsyncGenerator[str, None]:
+    """Generate SSE events for research progress."""
+    db = get_database()
+
+    # Initial check
+    session_doc = await db.sessions.find_one({"session_id": session_id})
+    if not session_doc:
+        yield f"data: {json.dumps({'type': 'error', 'message': 'Session not found'})}\n\n"
+        return
+
+    # Simulate research phases with events
+    phases = [
+        {"phase": "demographics", "message": "Gathering demographic data...", "progress": 10},
+        {"phase": "demographics", "message": "Analyzing population metrics...", "progress": 20},
+        {"phase": "competitors", "message": "Mapping competitor locations...", "progress": 30},
+        {"phase": "competitors", "message": "Analyzing market saturation...", "progress": 45},
+        {"phase": "demand", "message": "Researching demand signals...", "progress": 55},
+        {"phase": "demand", "message": "Analyzing petition data...", "progress": 65},
+        {"phase": "labor", "message": "Evaluating labor market...", "progress": 75},
+        {"phase": "supply_chain", "message": "Calculating supply chain logistics...", "progress": 85},
+        {"phase": "final", "message": "Compiling research report...", "progress": 95},
+    ]
+
+    # Check if research already completed
+    research_doc = await db.research_data.find_one({"session_id": session_id})
+    if research_doc:
+        # Send completion immediately
+        yield f"data: {json.dumps({'type': 'progress', 'phase': 'complete', 'message': 'Research complete', 'progress': 100})}\n\n"
+        research_doc.pop("_id", None)
+        yield f"data: {json.dumps({'type': 'complete', 'research': research_doc})}\n\n"
+        return
+
+    # Send started event
+    yield f"data: {json.dumps({'type': 'started', 'message': 'Research started'})}\n\n"
+
+    # Poll for completion while sending progress events
+    phase_idx = 0
+    max_polls = 60  # Max 60 seconds
+    poll_interval = 1.0
+
+    for poll_count in range(max_polls):
+        # Check if research completed
+        research_doc = await db.research_data.find_one({"session_id": session_id})
+        if research_doc:
+            # Research complete - send final events
+            yield f"data: {json.dumps({'type': 'progress', 'phase': 'complete', 'message': 'Research complete', 'progress': 100})}\n\n"
+            research_doc.pop("_id", None)
+            yield f"data: {json.dumps({'type': 'complete', 'research': research_doc})}\n\n"
+            return
+
+        # Check for failure
+        session_doc = await db.sessions.find_one({"session_id": session_id})
+        if session_doc:
+            pipeline = session_doc.get("pipeline", {})
+            if pipeline.get("current_stage") == "research_failed":
+                yield f"data: {json.dumps({'type': 'error', 'message': pipeline.get('research_error', 'Research failed')})}\n\n"
+                return
+
+        # Send progress event
+        if phase_idx < len(phases):
+            phase = phases[phase_idx]
+            yield f"data: {json.dumps({'type': 'progress', 'phase': phase['phase'], 'message': phase['message'], 'progress': phase['progress']})}\n\n"
+            phase_idx += 1
+        else:
+            # Loop back through phases with adjusted progress
+            yield f"data: {json.dumps({'type': 'progress', 'phase': 'processing', 'message': 'Processing data...', 'progress': 90 + (poll_count % 5)})}\n\n"
+
+        await asyncio.sleep(poll_interval)
+
+    # Timeout
+    yield f"data: {json.dumps({'type': 'error', 'message': 'Research timeout'})}\n\n"
+
+
+@router.get("/{session_id}/research/stream")
+async def stream_research(session_id: str):
+    """Stream research progress via SSE."""
+    db = get_database()
+
+    # Check session exists
+    session_doc = await db.sessions.find_one({"session_id": session_id})
+    if not session_doc:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    return StreamingResponse(
+        _research_event_generator(session_id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )

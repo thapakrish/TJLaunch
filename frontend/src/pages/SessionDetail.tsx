@@ -5,6 +5,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { AgentCard } from '@/components/AgentCard';
 import { DecisionCard } from '@/components/DecisionCard';
 import { InterventionForm } from '@/components/InterventionForm';
+import { PipelineProgress } from '@/components/PipelineProgress';
+import { ActivityTimeline } from '@/components/ActivityTimeline';
+import { ResearchCard } from '@/components/ResearchCard';
+import { VotingSummary } from '@/components/VotingSummary';
+import { ReportExport } from '@/components/ReportExport';
 import {
   getSession,
   startResearch,
@@ -14,12 +19,14 @@ import {
   getDecision,
   generateDecision,
   createVotingWebSocket,
+  createResearchEventSource,
   type Session,
   type ResearchData,
   type StakeholderVote,
   type AgentEvent,
   type FinalDecision,
   type HumanContext,
+  type ResearchStreamEvent,
 } from '@/lib/api';
 import {
   ArrowLeft,
@@ -57,6 +64,8 @@ export function SessionDetail() {
   const [session, setSession] = useState<Session | null>(null);
   const [research, setResearch] = useState<ResearchData | null>(null);
   const [researchStatus, setResearchStatus] = useState<string>('pending');
+  const [researchProgress, setResearchProgress] = useState<number>(0);
+  const [researchMessage, setResearchMessage] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [researchLoading, setResearchLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -65,8 +74,9 @@ export function SessionDetail() {
   const [votingStatus, setVotingStatus] = useState<string>('pending');
   const [votes, setVotes] = useState<StakeholderVote[]>([]);
   const [agentStatuses, setAgentStatuses] = useState<Record<string, 'waiting' | 'thinking' | 'completed' | 'error'>>({});
-  const [agentEvents, setAgentEvents] = useState<Record<string, AgentEvent[]>>({});  // All events per agent
-  const [latestAgentEvent, setLatestAgentEvent] = useState<Record<string, AgentEvent>>({});  // Latest event per agent
+  const [agentEvents, setAgentEvents] = useState<Record<string, AgentEvent[]>>({});
+  const [allEvents, setAllEvents] = useState<AgentEvent[]>([]);
+  const [latestAgentEvent, setLatestAgentEvent] = useState<Record<string, AgentEvent>>({});
   const [conflictsDetected, setConflictsDetected] = useState(false);
   const [votingLoading, setVotingLoading] = useState(false);
   const [humanContext, setHumanContext] = useState<HumanContext | null>(null);
@@ -78,6 +88,7 @@ export function SessionDetail() {
   const [decisionError, setDecisionError] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const sseCleanupRef = useRef<(() => void) | null>(null);
 
   const fetchSession = useCallback(async () => {
     if (!sessionId) return;
@@ -116,7 +127,6 @@ export function SessionDetail() {
       setVotes(data.votes);
       setConflictsDetected(data.conflicts_detected);
 
-      // Update agent statuses based on votes
       const newStatuses: Record<string, 'waiting' | 'thinking' | 'completed' | 'error'> = {};
       for (const stakeholder of STAKEHOLDERS) {
         const vote = data.votes.find(v => v.agent_id === stakeholder.agent_id);
@@ -158,21 +168,9 @@ export function SessionDetail() {
     fetchDecision();
   }, [fetchSession, fetchResearch, fetchVotes, fetchDecision]);
 
-  // Poll for research completion
-  useEffect(() => {
-    if (researchStatus === 'in_progress') {
-      const interval = setInterval(() => {
-        fetchResearch();
-        fetchSession();
-      }, 2000);
-      return () => clearInterval(interval);
-    }
-  }, [researchStatus, fetchResearch, fetchSession]);
-
   // WebSocket connection for voting and decision
   useEffect(() => {
     if (!sessionId) return;
-    // Connect when voting or decision is in progress
     if (votingStatus !== 'in_progress' && decisionStatus !== 'in_progress') return;
 
     const ws = createVotingWebSocket(sessionId);
@@ -188,7 +186,6 @@ export function SessionDetail() {
       if (message.type === 'agent_event') {
         const agentEvent = message.data as AgentEvent;
 
-        // Update agent status based on event
         setAgentStatuses(prev => ({
           ...prev,
           [agentEvent.agent_id]:
@@ -197,21 +194,20 @@ export function SessionDetail() {
             agentEvent.event_type === 'error' ? 'error' : prev[agentEvent.agent_id],
         }));
 
-        // Store latest event for each agent
         setLatestAgentEvent(prev => ({
           ...prev,
           [agentEvent.agent_id]: agentEvent,
         }));
 
-        // Accumulate all events for each agent
         setAgentEvents(prev => ({
           ...prev,
           [agentEvent.agent_id]: [...(prev[agentEvent.agent_id] || []), agentEvent],
         }));
 
-        // If completed, add vote
+        // Add to all events for timeline
+        setAllEvents(prev => [...prev, agentEvent]);
+
         if (agentEvent.event_type === 'completed' && agentEvent.completion) {
-          // Refetch votes to get full data
           fetchVotes();
         }
       } else if (message.type === 'voting_complete') {
@@ -253,29 +249,76 @@ export function SessionDetail() {
     if (!sessionId) return;
 
     setResearchLoading(true);
+    setResearchProgress(0);
+    setResearchMessage('Starting research...');
+
     try {
       await startResearch(sessionId);
       setResearchStatus('in_progress');
-      setTimeout(fetchResearch, 1000);
+
+      // Start SSE stream for progress updates
+      const cleanup = createResearchEventSource(
+        sessionId,
+        (event: ResearchStreamEvent) => {
+          if (event.type === 'progress') {
+            setResearchProgress(event.progress || 0);
+            setResearchMessage(event.message || '');
+          } else if (event.type === 'complete') {
+            setResearchStatus('completed');
+            if (event.research) {
+              setResearch(event.research as ResearchData);
+            }
+            setResearchLoading(false);
+            fetchSession();
+          } else if (event.type === 'error') {
+            setResearchStatus('failed');
+            setResearchMessage(event.message || 'Research failed');
+            setResearchLoading(false);
+          }
+        },
+        (error) => {
+          console.error('SSE error:', error);
+          // Fall back to polling
+          const interval = setInterval(async () => {
+            const data = await getResearch(sessionId);
+            setResearchStatus(data.status);
+            if (data.research) {
+              setResearch(data.research);
+              setResearchLoading(false);
+              clearInterval(interval);
+              fetchSession();
+            }
+          }, 2000);
+        }
+      );
+
+      sseCleanupRef.current = cleanup;
     } catch (err) {
       console.error('Failed to start research:', err);
-    } finally {
       setResearchLoading(false);
     }
   };
+
+  // Cleanup SSE on unmount
+  useEffect(() => {
+    return () => {
+      if (sseCleanupRef.current) {
+        sseCleanupRef.current();
+      }
+    };
+  }, []);
 
   const handleStartReview = async () => {
     if (!sessionId) return;
 
     setVotingLoading(true);
     try {
-      // Pass human context if provided
       await startReview(sessionId, humanContext || undefined);
       setVotingStatus('in_progress');
 
-      // Clear previous events and initialize all agents as thinking
       setAgentEvents({});
       setLatestAgentEvent({});
+      setAllEvents([]);
       const initialStatuses: Record<string, 'waiting' | 'thinking' | 'completed' | 'error'> = {};
       for (const s of STAKEHOLDERS) {
         initialStatuses[s.agent_id] = 'thinking';
@@ -347,6 +390,7 @@ export function SessionDetail() {
 
   const researchCompleted = researchStatus === 'completed' && research;
   const votingCompleted = votingStatus === 'completed' && votes.length === 4;
+  const isVotingInProgress = votingStatus === 'in_progress';
 
   return (
     <div className="min-h-screen bg-slate-50">
@@ -421,130 +465,37 @@ export function SessionDetail() {
           </CardContent>
         </Card>
 
-        {/* Pipeline Status */}
-        <Card className="mb-6">
-          <CardHeader>
-            <CardTitle className="text-lg">Evaluation Pipeline</CardTitle>
-            <CardDescription>
-              Current stage: {session.pipeline?.current_stage || 'Not started'}
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-3">
-              {[
-                { key: 'research', label: 'Research', completed: session.pipeline?.research_completed_at },
-                { key: 'voting', label: 'Stakeholder Voting', completed: session.pipeline?.voting_completed_at },
-                { key: 'resolution', label: 'Conflict Resolution', completed: session.pipeline?.resolution_completed_at },
-                { key: 'decision', label: 'Final Decision', completed: session.pipeline?.decision_completed_at },
-              ].map((stage, index) => (
-                <div key={stage.key} className="flex items-center gap-3">
-                  <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-medium ${
-                    stage.completed
-                      ? 'bg-green-100 text-green-700'
-                      : 'bg-slate-100 text-slate-400'
-                  }`}>
-                    {stage.completed ? <CheckCircle className="w-4 h-4" /> : index + 1}
-                  </div>
-                  <div className="flex-1">
-                    <p className={stage.completed ? 'font-medium' : 'text-slate-500'}>
-                      {stage.label}
-                    </p>
-                  </div>
-                  {stage.completed && (
-                    <span className="text-xs text-slate-400">
-                      {new Date(stage.completed).toLocaleTimeString()}
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-          </CardContent>
-        </Card>
+        {/* Pipeline Progress - New Component */}
+        <PipelineProgress
+          currentStage={session.pipeline?.current_stage || null}
+          researchCompleted={session.pipeline?.research_completed_at || null}
+          votingCompleted={session.pipeline?.voting_completed_at || null}
+          resolutionCompleted={session.pipeline?.resolution_completed_at || null}
+          decisionCompleted={session.pipeline?.decision_completed_at || null}
+          conflictsDetected={conflictsDetected}
+        />
 
-        {/* Research Section (collapsed when complete) */}
-        {!researchCompleted && (
-          <Card className="mb-6">
-            <CardHeader>
-              <CardTitle className="text-lg">Research Phase</CardTitle>
-              <CardDescription>
-                {researchStatus === 'pending' && 'Gather market data, demographics, and competitive analysis.'}
-                {researchStatus === 'in_progress' && 'Research in progress...'}
-                {researchStatus === 'failed' && 'Research failed. Please try again.'}
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              {researchStatus === 'pending' && (
-                <Button className="w-full" onClick={handleStartResearch} disabled={researchLoading}>
-                  {researchLoading ? (
-                    <>
-                      <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                      Starting...
-                    </>
-                  ) : (
-                    <>
-                      <Play className="w-4 h-4 mr-2" />
-                      Start Research
-                    </>
-                  )}
-                </Button>
-              )}
+        {/* Research Card - New Component with SSE progress */}
+        <ResearchCard
+          research={research}
+          status={researchStatus as 'pending' | 'in_progress' | 'completed' | 'failed'}
+          onStartResearch={handleStartResearch}
+          isLoading={researchLoading}
+        />
 
-              {researchStatus === 'in_progress' && (
-                <div className="flex items-center justify-center py-8">
-                  <div className="text-center">
-                    <Loader2 className="w-8 h-8 animate-spin text-blue-500 mx-auto mb-4" />
-                    <p className="text-slate-600">Gathering market data...</p>
-                  </div>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        )}
-
-        {/* Research Summary (when complete) */}
-        {researchCompleted && research && (
-          <Card className="mb-6 border-green-200">
-            <CardHeader className="pb-2">
-              <div className="flex items-center justify-between">
-                <CardTitle className="text-lg flex items-center gap-2">
-                  <CheckCircle className="w-5 h-5 text-green-500" />
-                  Research Complete
-                </CardTitle>
+        {/* Research Progress Bar (when in progress with SSE) */}
+        {researchStatus === 'in_progress' && researchProgress > 0 && (
+          <Card className="mb-6 border-blue-200">
+            <CardContent className="py-4">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-sm text-slate-600">{researchMessage}</span>
+                <span className="text-sm font-medium text-blue-600">{researchProgress}%</span>
               </div>
-            </CardHeader>
-            <CardContent>
-              <div className="grid grid-cols-2 md:grid-cols-5 gap-4 text-sm">
-                <div>
-                  <p className="text-slate-500">Population</p>
-                  <p className="font-semibold">{research.demographics.population.toLocaleString()}</p>
-                </div>
-                <div>
-                  <p className="text-slate-500">Median Income</p>
-                  <p className="font-semibold">${research.demographics.median_income.toLocaleString()}</p>
-                </div>
-                <div>
-                  <p className="text-slate-500">Competitors</p>
-                  <p className="font-semibold">{research.competitor_analysis.total_competitors}</p>
-                </div>
-                <div>
-                  <p className="text-slate-500">Petition Signatures</p>
-                  <p className="font-semibold">{research.demand_signals.petition_signatures?.toLocaleString() || 'N/A'}</p>
-                </div>
-                <div>
-                  <p className="text-slate-500">Cannibalization</p>
-                  <p className={`font-semibold ${
-                    research.competitor_analysis.cannibalization_risk === 'HIGH' ? 'text-red-600' :
-                    research.competitor_analysis.cannibalization_risk === 'MEDIUM' ? 'text-amber-600' :
-                    'text-green-600'
-                  }`}>
-                    {research.competitor_analysis.cannibalization_risk || 'N/A'}
-                    {research.competitor_analysis.existing_tj_stores?.length > 0 && (
-                      <span className="text-xs text-slate-400 ml-1">
-                        ({research.competitor_analysis.existing_tj_stores.length} nearby)
-                      </span>
-                    )}
-                  </p>
-                </div>
+              <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-blue-500 transition-all duration-300"
+                  style={{ width: `${researchProgress}%` }}
+                />
               </div>
             </CardContent>
           </Card>
@@ -575,7 +526,7 @@ export function SessionDetail() {
               )}
             </div>
 
-            {/* Human Context Intervention Form - show before voting starts */}
+            {/* Human Context Intervention Form */}
             {votingStatus === 'pending' && (
               <div className="mb-4">
                 <InterventionForm
@@ -588,6 +539,18 @@ export function SessionDetail() {
                     Context will be provided to agents when review starts
                   </p>
                 )}
+              </div>
+            )}
+
+            {/* Activity Timeline - New Component (show during voting) */}
+            {(isVotingInProgress || votingCompleted) && allEvents.length > 0 && (
+              <div className="mb-4">
+                <ActivityTimeline
+                  events={allEvents}
+                  isLoading={isVotingInProgress}
+                  title="Agent Activity"
+                  autoCollapse={true}
+                />
               </div>
             )}
 
@@ -608,7 +571,7 @@ export function SessionDetail() {
                 const vote = votes.find(v => v.agent_id === stakeholder.agent_id);
                 const status = agentStatuses[stakeholder.agent_id] || 'waiting';
                 const latestEvent = latestAgentEvent[stakeholder.agent_id];
-                const allEvents = agentEvents[stakeholder.agent_id] || [];
+                const events = agentEvents[stakeholder.agent_id] || [];
 
                 return (
                   <AgentCard
@@ -621,49 +584,21 @@ export function SessionDetail() {
                     status={status}
                     vote={vote}
                     latestEvent={latestEvent}
-                    allEvents={allEvents}
+                    allEvents={events}
                     thinkingText={status === 'thinking' && latestEvent ? latestEvent.content : undefined}
                   />
                 );
               })}
             </div>
 
-            {/* Vote Summary Bar */}
-            {votingCompleted && votes.length > 0 && (
-              <Card className="mt-4">
-                <CardContent className="py-4">
-                  <div className="flex items-center justify-between">
-                    <div className="flex gap-2">
-                      {votes.map((vote) => (
-                        <div
-                          key={vote.agent_id}
-                          className={`px-3 py-1 rounded text-sm font-medium ${
-                            vote.vote === 'STRONG_APPROVE' || vote.vote === 'APPROVE'
-                              ? 'bg-green-100 text-green-700'
-                              : vote.vote === 'CONDITIONAL'
-                              ? 'bg-amber-100 text-amber-700'
-                              : 'bg-red-100 text-red-700'
-                          }`}
-                        >
-                          {vote.stakeholder_name.split(' ')[0]}: {vote.score}
-                        </div>
-                      ))}
-                    </div>
-                    <div className="text-right">
-                      <p className="text-sm text-slate-500">Average Score</p>
-                      <p className="text-2xl font-bold">
-                        {Math.round(votes.reduce((sum, v) => sum + v.score, 0) / votes.length)}
-                      </p>
-                    </div>
-                  </div>
-                </CardContent>
-              </Card>
+            {/* Vote Summary - New Component */}
+            {votingCompleted && (
+              <VotingSummary votes={votes} conflictsDetected={conflictsDetected} />
             )}
 
             {/* Decision Section */}
             {votingCompleted && (
               <div className="mt-6 space-y-4">
-                {/* Show decision if available */}
                 {(decision || decisionStatus === 'in_progress' || decisionError) && (
                   <DecisionCard
                     decision={decision}
@@ -672,7 +607,6 @@ export function SessionDetail() {
                   />
                 )}
 
-                {/* Generate Decision Button - only show if no decision yet */}
                 {!decision && decisionStatus !== 'in_progress' && !decisionError && (
                   <Card>
                     <CardHeader>
@@ -710,7 +644,6 @@ export function SessionDetail() {
                   </Card>
                 )}
 
-                {/* Retry button if decision failed */}
                 {decisionError && (
                   <Button
                     className="w-full"
@@ -722,6 +655,14 @@ export function SessionDetail() {
                     Retry Decision Generation
                   </Button>
                 )}
+
+                {/* Report Export - New Component */}
+                <ReportExport
+                  session={session}
+                  research={research}
+                  votes={votes}
+                  decision={decision}
+                />
               </div>
             )}
           </div>

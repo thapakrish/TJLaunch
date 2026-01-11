@@ -402,3 +402,50 @@ export async function getDecision(sessionId: string): Promise<DecisionResponse> 
 
   return response.json();
 }
+
+// ============================================================================
+// SSE Research Streaming
+// ============================================================================
+
+export interface ResearchStreamEvent {
+  type: 'started' | 'progress' | 'complete' | 'error';
+  message?: string;
+  phase?: string;
+  progress?: number;
+  research?: ResearchData;
+}
+
+export function createResearchEventSource(
+  sessionId: string,
+  onEvent: (event: ResearchStreamEvent) => void,
+  onError?: (error: Error) => void
+): () => void {
+  const eventSource = new EventSource(`${API_BASE}/sessions/${sessionId}/research/stream`);
+
+  eventSource.onmessage = (event) => {
+    try {
+      const data = JSON.parse(event.data) as ResearchStreamEvent;
+      onEvent(data);
+
+      // Close on complete or error
+      if (data.type === 'complete' || data.type === 'error') {
+        eventSource.close();
+      }
+    } catch (err) {
+      console.error('Failed to parse SSE event:', err);
+    }
+  };
+
+  eventSource.onerror = (err) => {
+    console.error('SSE error:', err);
+    eventSource.close();
+    if (onError) {
+      onError(new Error('Research stream connection failed'));
+    }
+  };
+
+  // Return cleanup function
+  return () => {
+    eventSource.close();
+  };
+}
