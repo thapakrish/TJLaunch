@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { AgentCard } from '@/components/AgentCard';
 import { DecisionCard } from '@/components/DecisionCard';
+import { InterventionForm } from '@/components/InterventionForm';
 import {
   getSession,
   startResearch,
@@ -17,8 +18,8 @@ import {
   type ResearchData,
   type StakeholderVote,
   type AgentEvent,
-  type VotingStatus,
   type FinalDecision,
+  type HumanContext,
 } from '@/lib/api';
 import {
   ArrowLeft,
@@ -29,12 +30,7 @@ import {
   Loader2,
   Play,
   Users,
-  TrendingUp,
-  Store,
-  Briefcase,
-  Truck,
   CheckCircle,
-  AlertCircle,
   RefreshCw,
   AlertTriangle,
 } from 'lucide-react';
@@ -69,9 +65,11 @@ export function SessionDetail() {
   const [votingStatus, setVotingStatus] = useState<string>('pending');
   const [votes, setVotes] = useState<StakeholderVote[]>([]);
   const [agentStatuses, setAgentStatuses] = useState<Record<string, 'waiting' | 'thinking' | 'completed' | 'error'>>({});
-  const [agentEvents, setAgentEvents] = useState<Record<string, AgentEvent>>({});
+  const [agentEvents, setAgentEvents] = useState<Record<string, AgentEvent[]>>({});  // All events per agent
+  const [latestAgentEvent, setLatestAgentEvent] = useState<Record<string, AgentEvent>>({});  // Latest event per agent
   const [conflictsDetected, setConflictsDetected] = useState(false);
   const [votingLoading, setVotingLoading] = useState(false);
+  const [humanContext, setHumanContext] = useState<HumanContext | null>(null);
 
   // Decision state
   const [decision, setDecision] = useState<FinalDecision | null>(null);
@@ -194,15 +192,21 @@ export function SessionDetail() {
         setAgentStatuses(prev => ({
           ...prev,
           [agentEvent.agent_id]:
-            agentEvent.event_type === 'started' || agentEvent.event_type === 'thinking' ? 'thinking' :
+            agentEvent.event_type === 'started' || agentEvent.event_type === 'thinking' || agentEvent.event_type === 'reasoning' ? 'thinking' :
             agentEvent.event_type === 'completed' ? 'completed' :
             agentEvent.event_type === 'error' ? 'error' : prev[agentEvent.agent_id],
         }));
 
         // Store latest event for each agent
-        setAgentEvents(prev => ({
+        setLatestAgentEvent(prev => ({
           ...prev,
           [agentEvent.agent_id]: agentEvent,
+        }));
+
+        // Accumulate all events for each agent
+        setAgentEvents(prev => ({
+          ...prev,
+          [agentEvent.agent_id]: [...(prev[agentEvent.agent_id] || []), agentEvent],
         }));
 
         // If completed, add vote
@@ -265,10 +269,13 @@ export function SessionDetail() {
 
     setVotingLoading(true);
     try {
-      await startReview(sessionId);
+      // Pass human context if provided
+      await startReview(sessionId, humanContext || undefined);
       setVotingStatus('in_progress');
 
-      // Initialize all agents as thinking
+      // Clear previous events and initialize all agents as thinking
+      setAgentEvents({});
+      setLatestAgentEvent({});
       const initialStatuses: Record<string, 'waiting' | 'thinking' | 'completed' | 'error'> = {};
       for (const s of STAKEHOLDERS) {
         initialStatuses[s.agent_id] = 'thinking';
@@ -279,6 +286,10 @@ export function SessionDetail() {
     } finally {
       setVotingLoading(false);
     }
+  };
+
+  const handleContextSubmit = (context: HumanContext) => {
+    setHumanContext(context);
   };
 
   const handleGenerateDecision = async () => {
@@ -502,7 +513,7 @@ export function SessionDetail() {
               </div>
             </CardHeader>
             <CardContent>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-4 text-sm">
                 <div>
                   <p className="text-slate-500">Population</p>
                   <p className="font-semibold">{research.demographics.population.toLocaleString()}</p>
@@ -518,6 +529,21 @@ export function SessionDetail() {
                 <div>
                   <p className="text-slate-500">Petition Signatures</p>
                   <p className="font-semibold">{research.demand_signals.petition_signatures?.toLocaleString() || 'N/A'}</p>
+                </div>
+                <div>
+                  <p className="text-slate-500">Cannibalization</p>
+                  <p className={`font-semibold ${
+                    research.competitor_analysis.cannibalization_risk === 'HIGH' ? 'text-red-600' :
+                    research.competitor_analysis.cannibalization_risk === 'MEDIUM' ? 'text-amber-600' :
+                    'text-green-600'
+                  }`}>
+                    {research.competitor_analysis.cannibalization_risk || 'N/A'}
+                    {research.competitor_analysis.existing_tj_stores?.length > 0 && (
+                      <span className="text-xs text-slate-400 ml-1">
+                        ({research.competitor_analysis.existing_tj_stores.length} nearby)
+                      </span>
+                    )}
+                  </p>
                 </div>
               </div>
             </CardContent>
@@ -549,6 +575,22 @@ export function SessionDetail() {
               )}
             </div>
 
+            {/* Human Context Intervention Form - show before voting starts */}
+            {votingStatus === 'pending' && (
+              <div className="mb-4">
+                <InterventionForm
+                  onSubmit={handleContextSubmit}
+                  disabled={votingLoading}
+                />
+                {humanContext && Object.keys(humanContext).length > 0 && (
+                  <p className="text-sm text-green-600 mt-2 flex items-center gap-1">
+                    <CheckCircle className="w-4 h-4" />
+                    Context will be provided to agents when review starts
+                  </p>
+                )}
+              </div>
+            )}
+
             {/* Conflict Banner */}
             {conflictsDetected && votingCompleted && (
               <div className="mb-4 p-4 bg-amber-50 border border-amber-200 rounded-lg flex items-center gap-3">
@@ -565,7 +607,8 @@ export function SessionDetail() {
               {STAKEHOLDERS.map((stakeholder) => {
                 const vote = votes.find(v => v.agent_id === stakeholder.agent_id);
                 const status = agentStatuses[stakeholder.agent_id] || 'waiting';
-                const latestEvent = agentEvents[stakeholder.agent_id];
+                const latestEvent = latestAgentEvent[stakeholder.agent_id];
+                const allEvents = agentEvents[stakeholder.agent_id] || [];
 
                 return (
                   <AgentCard
@@ -578,6 +621,7 @@ export function SessionDetail() {
                     status={status}
                     vote={vote}
                     latestEvent={latestEvent}
+                    allEvents={allEvents}
                     thinkingText={status === 'thinking' && latestEvent ? latestEvent.content : undefined}
                   />
                 );

@@ -58,10 +58,20 @@ class AgentEventType(str, Enum):
     """Types of agent events."""
     STARTED = "started"
     THINKING = "thinking"
+    REASONING = "reasoning"  # Detailed reasoning step
+    ANALYZING = "analyzing"  # Analyzing specific data
     TOOL_CALL = "tool_call"
     TOOL_RESULT = "tool_result"
     COMPLETED = "completed"
     ERROR = "error"
+
+
+class ReasoningStep(BaseModel):
+    """A single reasoning step from an agent."""
+    step: str = Field(..., description="What the agent is analyzing")
+    observation: str = Field(..., description="What the agent observed")
+    assessment: Optional[str] = Field(None, description="Agent's assessment")
+    sentiment: Optional[str] = Field(None, description="positive, negative, neutral, or mixed")
 
 
 class AgentEvent(BaseModel):
@@ -75,6 +85,8 @@ class AgentEvent(BaseModel):
     timestamp: datetime = Field(default_factory=datetime.utcnow)
     tool_call: Optional[dict] = None
     completion: Optional[dict] = None
+    reasoning: Optional[ReasoningStep] = None  # Detailed reasoning for this step
+    progress: Optional[float] = None  # 0-100 progress percentage
 
 
 class VotingStatus(BaseModel):

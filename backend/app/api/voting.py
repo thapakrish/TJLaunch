@@ -3,9 +3,11 @@
 import asyncio
 import json
 from datetime import datetime
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+
+from pydantic import BaseModel, Field
 
 from app.db.mongodb import get_database
 from app.schemas.session import SessionStatus
@@ -17,6 +19,21 @@ from app.schemas.vote import (
 )
 from app.agents.stakeholders import run_stakeholder_voting, detect_conflicts, STAKEHOLDER_INFO
 from app.agents.synthesis_agent import generate_final_decision
+
+
+class StartReviewRequest(BaseModel):
+    """Request body for starting a review with optional human context."""
+    human_context: Optional[Dict[str, str]] = Field(
+        None,
+        description="Optional context to inject per agent. Keys: 'all' for global, or agent_id for specific agent."
+    )
+
+
+class HumanInterventionRequest(BaseModel):
+    """Request body for human intervention/context injection."""
+    agent_id: Optional[str] = Field(None, description="Specific agent to target, or None for all")
+    context: str = Field(..., description="Context to inject into the agent's analysis")
+    intervention_type: str = Field("context", description="Type: context, override, or clarification")
 
 router = APIRouter()
 
@@ -76,25 +93,37 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
 
 async def broadcast_agent_event(event: AgentEvent):
     """Broadcast an agent event to all connected clients."""
+    event_data = {
+        "agent_id": event.agent_id,
+        "agent_name": event.agent_name,
+        "agent_role": event.agent_role,
+        "event_type": event.event_type.value,
+        "content": event.content,
+        "timestamp": event.timestamp.isoformat(),
+        "completion": event.completion,
+        "progress": event.progress,
+    }
+
+    # Include reasoning if present
+    if event.reasoning:
+        event_data["reasoning"] = {
+            "step": event.reasoning.step,
+            "observation": event.reasoning.observation,
+            "assessment": event.reasoning.assessment,
+            "sentiment": event.reasoning.sentiment,
+        }
+
     await manager.broadcast(
         event.session_id,
         {
             "type": "agent_event",
-            "data": {
-                "agent_id": event.agent_id,
-                "agent_name": event.agent_name,
-                "agent_role": event.agent_role,
-                "event_type": event.event_type.value,
-                "content": event.content,
-                "timestamp": event.timestamp.isoformat(),
-                "completion": event.completion,
-            },
+            "data": event_data,
         },
     )
 
     # Also store event in MongoDB for replay
     db = get_database()
-    await db.agent_events.insert_one({
+    event_doc = {
         "session_id": event.session_id,
         "agent_id": event.agent_id,
         "agent_name": event.agent_name,
@@ -103,10 +132,15 @@ async def broadcast_agent_event(event: AgentEvent):
         "content": event.content,
         "timestamp": event.timestamp,
         "completion": event.completion,
-    })
+        "progress": event.progress,
+    }
+    if event.reasoning:
+        event_doc["reasoning"] = event.reasoning.model_dump()
+
+    await db.agent_events.insert_one(event_doc)
 
 
-async def _run_voting_task(session_id: str, session_doc: dict):
+async def _run_voting_task(session_id: str, session_doc: dict, human_context: dict = None):
     """Background task to run stakeholder voting."""
     db = get_database()
 
@@ -140,6 +174,7 @@ async def _run_voting_task(session_id: str, session_doc: dict):
             target_location=target_location,
             site_details=site_details,
             research_data=research_data,
+            human_context=human_context,
             on_event=broadcast_agent_event,
         )
 
@@ -225,8 +260,8 @@ async def _run_voting_task(session_id: str, session_doc: dict):
 
 
 @router.post("/{session_id}/start-review")
-async def start_review(session_id: str):
-    """Start the stakeholder review phase."""
+async def start_review(session_id: str, request: StartReviewRequest = None):
+    """Start the stakeholder review phase with optional human context."""
     db = get_database()
 
     # Get session
@@ -251,6 +286,16 @@ async def start_review(session_id: str):
             "session_id": session_id,
         }
 
+    # Extract human context if provided
+    human_context = request.human_context if request else None
+
+    # Store human context in session if provided
+    if human_context:
+        await db.sessions.update_one(
+            {"session_id": session_id},
+            {"$set": {"human_context_injection": human_context}}
+        )
+
     # Update session status
     await db.sessions.update_one(
         {"session_id": session_id},
@@ -263,14 +308,15 @@ async def start_review(session_id: str):
         },
     )
 
-    # Start voting in background
-    asyncio.create_task(_run_voting_task(session_id, doc))
+    # Start voting in background with human context
+    asyncio.create_task(_run_voting_task(session_id, doc, human_context))
 
     return {
         "status": "started",
         "message": "Stakeholder review started",
         "session_id": session_id,
         "stakeholders": list(STAKEHOLDER_INFO.keys()),
+        "human_context_applied": human_context is not None,
     }
 
 

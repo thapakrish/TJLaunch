@@ -37,12 +37,22 @@ class Competitor(BaseModel):
     status: str = "active"
 
 
+class ExistingTJStore(BaseModel):
+    """Existing Trader Joe's store nearby (for cannibalization assessment)."""
+    address: str
+    distance_miles: float
+    estimated_annual_sales: Optional[int] = None
+    store_size_sqft: Optional[int] = None
+
+
 class CompetitorAnalysis(BaseModel):
     """Competition analysis for the area."""
     competitors: List[Competitor] = Field(default_factory=list)
     total_competitors: int = 0
     market_saturation: str = Field(..., description="LOW, MEDIUM, or HIGH")
     competitive_advantage: Optional[str] = None
+    existing_tj_stores: List[ExistingTJStore] = Field(default_factory=list)
+    cannibalization_risk: Optional[str] = Field(None, description="LOW, MEDIUM, or HIGH")
 
 
 class ComparableStore(BaseModel):

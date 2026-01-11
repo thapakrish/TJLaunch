@@ -127,11 +127,20 @@ export interface Competitor {
   status: string;
 }
 
+export interface ExistingTJStore {
+  address: string;
+  distance_miles: number;
+  estimated_annual_sales: number | null;
+  store_size_sqft: number | null;
+}
+
 export interface CompetitorAnalysis {
   competitors: Competitor[];
   total_competitors: number;
   market_saturation: string;
   competitive_advantage: string | null;
+  existing_tj_stores: ExistingTJStore[];
+  cannibalization_risk: string | null;
 }
 
 export interface ComparableStore {
@@ -264,23 +273,50 @@ export interface StakeholderInfo {
   avatar: string;
 }
 
+export interface ReasoningStep {
+  step: string;
+  observation: string;
+  assessment?: string;
+  sentiment?: 'positive' | 'negative' | 'neutral' | 'mixed';
+}
+
 export interface AgentEvent {
   agent_id: string;
   agent_name: string;
   agent_role: string;
-  event_type: 'started' | 'thinking' | 'tool_call' | 'tool_result' | 'completed' | 'error';
+  event_type: 'started' | 'thinking' | 'reasoning' | 'analyzing' | 'tool_call' | 'tool_result' | 'completed' | 'error';
   content: string;
   timestamp: string;
+  progress?: number;
+  reasoning?: ReasoningStep;
   completion?: {
     vote: string;
     score: number;
     confidence: number;
+    key_strengths?: string[];
+    key_concerns?: Concern[];
+    recommendation?: string;
   };
 }
 
-export async function startReview(sessionId: string): Promise<{ status: string; message: string }> {
+export interface HumanContext {
+  all?: string;  // Global context for all agents
+  martha_chen?: string;
+  derek_thompson?: string;
+  priya_sharma?: string;
+  marcus_williams?: string;
+}
+
+export async function startReview(
+  sessionId: string,
+  humanContext?: HumanContext
+): Promise<{ status: string; message: string; human_context_applied?: boolean }> {
   const response = await fetch(`${API_BASE}/sessions/${sessionId}/start-review`, {
     method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ human_context: humanContext }),
   });
 
   if (!response.ok) {

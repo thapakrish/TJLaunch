@@ -1,5 +1,6 @@
+import { useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Loader2, CheckCircle, AlertCircle, ThumbsUp, ThumbsDown, HelpCircle } from 'lucide-react';
+import { Loader2, CheckCircle, AlertCircle, ThumbsUp, ThumbsDown, HelpCircle, Brain, TrendingUp, TrendingDown, Minus, ChevronDown, ChevronUp } from 'lucide-react';
 import type { StakeholderVote, AgentEvent } from '@/lib/api';
 
 interface AgentCardProps {
@@ -12,6 +13,7 @@ interface AgentCardProps {
   thinkingText?: string;
   vote?: StakeholderVote;
   latestEvent?: AgentEvent;
+  allEvents?: AgentEvent[];  // All events for this agent
 }
 
 const colorClasses: Record<string, { bg: string; text: string; border: string }> = {
@@ -35,18 +37,33 @@ const voteIcons: Record<string, React.ReactNode> = {
   REJECT: <ThumbsDown className="w-4 h-4" />,
 };
 
+const sentimentIcons: Record<string, React.ReactNode> = {
+  positive: <TrendingUp className="w-3 h-3 text-green-500" />,
+  negative: <TrendingDown className="w-3 h-3 text-red-500" />,
+  neutral: <Minus className="w-3 h-3 text-slate-400" />,
+  mixed: <Brain className="w-3 h-3 text-amber-500" />,
+};
+
 export function AgentCard({
-  agentId,
   name,
   role,
   color,
   avatar,
   status,
-  thinkingText,
   vote,
   latestEvent,
+  allEvents = [],
 }: AgentCardProps) {
+  const [showReasoning, setShowReasoning] = useState(false);
   const colors = colorClasses[color] || colorClasses.blue;
+
+  // Get reasoning events for this agent
+  const reasoningEvents = allEvents.filter(
+    e => e.event_type === 'reasoning' && e.reasoning
+  );
+
+  // Get progress from latest event
+  const progress = latestEvent?.progress || 0;
 
   return (
     <Card className={`transition-all duration-300 ${status === 'thinking' ? 'ring-2 ring-blue-400 shadow-lg' : ''}`}>
@@ -72,10 +89,18 @@ export function AgentCard({
               </span>
             )}
             {status === 'thinking' && (
-              <span className="text-xs text-blue-500 flex items-center gap-1">
-                <Loader2 className="w-3 h-3 animate-spin" />
-                Analyzing
-              </span>
+              <div className="flex items-center gap-2">
+                <div className="w-16 h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-blue-500 transition-all duration-300"
+                    style={{ width: `${progress}%` }}
+                  />
+                </div>
+                <span className="text-xs text-blue-500 flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  {Math.round(progress)}%
+                </span>
+              </div>
             )}
             {status === 'completed' && (
               <span className="text-xs text-green-500 flex items-center gap-1">
@@ -94,16 +119,30 @@ export function AgentCard({
       </CardHeader>
 
       <CardContent>
-        {/* Thinking text */}
-        {status === 'thinking' && thinkingText && (
-          <div className="mb-3 p-2 bg-slate-50 rounded text-sm text-slate-600 italic">
-            {thinkingText}
+        {/* Live reasoning steps while thinking - show latest 3 */}
+        {status === 'thinking' && reasoningEvents.length > 0 && (
+          <div className="mb-3 space-y-1.5">
+            {reasoningEvents.slice(-3).map((event, idx) => (
+              <div
+                key={idx}
+                className={`p-2 rounded text-xs flex items-center justify-between ${
+                  event.reasoning?.sentiment === 'positive' ? 'bg-green-50 text-green-700' :
+                  event.reasoning?.sentiment === 'negative' ? 'bg-red-50 text-red-700' :
+                  'bg-slate-50 text-slate-600'
+                }`}
+              >
+                <span>
+                  <strong>{event.reasoning?.step}:</strong> {event.reasoning?.observation}
+                </span>
+                {event.reasoning?.sentiment && sentimentIcons[event.reasoning.sentiment]}
+              </div>
+            ))}
           </div>
         )}
 
-        {/* Latest event while thinking */}
-        {status === 'thinking' && latestEvent && !thinkingText && (
-          <div className="mb-3 p-2 bg-slate-50 rounded text-sm text-slate-600 italic">
+        {/* Current thinking text */}
+        {status === 'thinking' && latestEvent && latestEvent.event_type === 'thinking' && (
+          <div className="mb-3 p-2 bg-blue-50 rounded text-sm text-blue-600 italic animate-pulse">
             {latestEvent.content}
           </div>
         )}
@@ -141,6 +180,55 @@ export function AgentCard({
                     </li>
                   ))}
                 </ul>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Persistent Reasoning History - show for completed agents with reasoning */}
+        {status === 'completed' && reasoningEvents.length > 0 && (
+          <div className="mt-3 pt-3 border-t border-slate-100">
+            <button
+              onClick={() => setShowReasoning(!showReasoning)}
+              className="w-full flex items-center justify-between text-xs text-slate-500 hover:text-slate-700 transition-colors"
+            >
+              <span className="flex items-center gap-1.5">
+                <Brain className="w-3.5 h-3.5" />
+                View Reasoning ({reasoningEvents.length} steps)
+              </span>
+              {showReasoning ? (
+                <ChevronUp className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </button>
+
+            {showReasoning && (
+              <div className="mt-2 space-y-1.5 max-h-64 overflow-y-auto">
+                {reasoningEvents.map((event, idx) => (
+                  <div
+                    key={idx}
+                    className={`p-2 rounded text-xs flex items-start justify-between gap-2 ${
+                      event.reasoning?.sentiment === 'positive' ? 'bg-green-50 text-green-700' :
+                      event.reasoning?.sentiment === 'negative' ? 'bg-red-50 text-red-700' :
+                      event.reasoning?.sentiment === 'mixed' ? 'bg-amber-50 text-amber-700' :
+                      'bg-slate-50 text-slate-600'
+                    }`}
+                  >
+                    <div className="flex-1">
+                      <div className="font-medium">{event.reasoning?.step}</div>
+                      <div className="mt-0.5 opacity-90">{event.reasoning?.observation}</div>
+                      {event.reasoning?.assessment && (
+                        <div className="mt-1 text-[10px] opacity-75 italic">
+                          {event.reasoning.assessment}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex-shrink-0">
+                      {event.reasoning?.sentiment && sentimentIcons[event.reasoning.sentiment]}
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
           </div>
